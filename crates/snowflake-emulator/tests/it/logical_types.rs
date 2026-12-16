@@ -647,6 +647,37 @@ async fn derived_table_and_cte_columns_keep_their_inferred_type() {
                 "002034",
                 "Invalid data type [VARCHAR(5)] for predicate [x]",
             ),
+            // Temporal and unbounded cast targets keep Snowflake's printed type.
+            (
+                "SELECT 1 FROM (SELECT CAST('2024-01-01' AS DATE) AS x) t WHERE x",
+                "002034",
+                "Invalid data type [DATE] for predicate [x]",
+            ),
+            (
+                "SELECT 1 FROM (SELECT DATE '2024-01-01' AS x) t WHERE x",
+                "002034",
+                "Invalid data type [DATE] for predicate [x]",
+            ),
+            (
+                "SELECT 1 FROM (SELECT TO_DATE('2024-01-01') AS x) t WHERE x",
+                "002034",
+                "Invalid data type [DATE] for predicate [x]",
+            ),
+            (
+                "SELECT 1 FROM (SELECT CAST('2024-01-01' AS TIMESTAMP_NTZ) AS x) t WHERE x",
+                "002034",
+                "Invalid data type [TIMESTAMP_NTZ(9)] for predicate [x]",
+            ),
+            (
+                "SELECT 1 FROM (SELECT CAST('2024-01-01' AS TIME) AS x) t WHERE x",
+                "002034",
+                "Invalid data type [TIME(9)] for predicate [x]",
+            ),
+            (
+                "SELECT 1 FROM (SELECT CAST('false' AS VARCHAR) AS x) t WHERE x",
+                "002034",
+                "Invalid data type [VARCHAR(134217728)] for predicate [x]",
+            ),
             (
                 "SELECT NOT COALESCE(x, FALSE) FROM (SELECT 'maybe' AS x)",
                 "100037",

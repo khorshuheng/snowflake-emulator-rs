@@ -74,7 +74,12 @@ impl Engine {
         // reader: DataFusion's coercion would build an `i64` nanosecond literal,
         // which cannot hold year 1 (see `dt_operands`).
         dt_operands::rewrite_statement(statement, &json);
-        bool_rewrite::rewrite_statement(statement, &boolean)?;
+        bool_rewrite::rewrite_statement(
+            statement,
+            &boolean,
+            &json,
+            session.timestamp_type_mapping,
+        )?;
         Ok(json)
     }
 

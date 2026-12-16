@@ -53,10 +53,11 @@ use datafusion::sql::sqlparser::ast::{
 
 use super::ast_helpers::function_expr;
 use super::bool_udf::BoolFunction;
+use super::json_rewrite::JsonContext;
 use super::query_names::ProjectionNamer;
 use super::str_convert::ConvertFunction;
 use crate::error::EmulatorError;
-use crate::model::types::SnowflakeType;
+use crate::model::types::{MAX_VARCHAR_LENGTH, SnowflakeType, TimestampTypeMapping};
 
 /// The declared type(s) of every column the statement mentions.
 ///
@@ -110,12 +111,6 @@ impl BoolContext {
         self.columns.get(&name.to_lowercase())?.unique()
     }
 
-    fn is_conflicting_column(&self, name: &str) -> bool {
-        self.columns
-            .get(&name.to_lowercase())
-            .is_some_and(|entry| entry.types.len() > 1)
-    }
-
     /// A name declared more than one way is safe to coerce when all of its
     /// declarations are BOOLEAN or convertible to it and at least one is not
     /// already BOOLEAN (`sf_bool_coerce` is the identity on a BOOLEAN value).
@@ -145,8 +140,10 @@ impl BoolContext {
 pub(crate) fn rewrite_statement(
     statement: &mut Statement,
     context: &BoolContext,
+    json: &JsonContext,
+    timestamp_mapping: TimestampTypeMapping,
 ) -> Result<(), EmulatorError> {
-    let expanded = with_projection_types(statement, context);
+    let expanded = with_projection_types(statement, context, json, timestamp_mapping);
     let mut visitor = BoolVisitor {
         context: &expanded,
         names: ProjectionNamer::default(),
@@ -168,12 +165,19 @@ pub(crate) fn rewrite_statement(
 /// later one is already in the context its parent reads. The walk repeats until
 /// a pass adds no name, which covers a recursive CTE whose self-reference is
 /// only typed after its own projection lands.
-fn with_projection_types(statement: &Statement, context: &BoolContext) -> BoolContext {
+fn with_projection_types(
+    statement: &Statement,
+    context: &BoolContext,
+    json: &JsonContext,
+    timestamp_mapping: TimestampTypeMapping,
+) -> BoolContext {
     let mut expanded = context.clone();
     loop {
         let mut collector = ProjectionCollector {
             working: expanded,
             changed: false,
+            json,
+            timestamp_mapping,
         };
         let _ = Visit::visit(statement, &mut collector);
         expanded = collector.working;
@@ -183,12 +187,14 @@ fn with_projection_types(statement: &Statement, context: &BoolContext) -> BoolCo
     }
 }
 
-struct ProjectionCollector {
+struct ProjectionCollector<'a> {
     working: BoolContext,
     changed: bool,
+    json: &'a JsonContext,
+    timestamp_mapping: TimestampTypeMapping,
 }
 
-impl ProjectionCollector {
+impl ProjectionCollector<'_> {
     fn record(&mut self, name: &str, data_type: SnowflakeType) {
         if self.working.insert_inferred(name, data_type) {
             self.changed = true;
@@ -196,14 +202,20 @@ impl ProjectionCollector {
     }
 }
 
-impl Visitor for ProjectionCollector {
+impl Visitor for ProjectionCollector<'_> {
     type Break = ();
 
     /// Post-order: every nested query and CTE query has already been recorded
     /// into `working`, so a parent's projection can infer its source type.
     fn post_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
         let mut found = Vec::new();
-        collect_projection_types(&query.body, &self.working, &mut found);
+        collect_projection_types(
+            &query.body,
+            &self.working,
+            self.json,
+            self.timestamp_mapping,
+            &mut found,
+        );
         for (name, data_type) in found {
             self.record(&name, data_type);
         }
@@ -218,7 +230,12 @@ impl Visitor for ProjectionCollector {
                     .iter()
                     .map(|column| column.name.value.as_str())
                     .collect();
-                let types = source_column_types(&cte.query.body, &self.working);
+                let types = source_column_types(
+                    &cte.query.body,
+                    &self.working,
+                    self.json,
+                    self.timestamp_mapping,
+                );
                 let pairs: Vec<(String, SnowflakeType)> = names
                     .into_iter()
                     .zip(types)
@@ -238,6 +255,8 @@ impl Visitor for ProjectionCollector {
 fn collect_projection_types(
     body: &SetExpr,
     context: &BoolContext,
+    json: &JsonContext,
+    timestamp_mapping: TimestampTypeMapping,
     found: &mut Vec<(String, SnowflakeType)>,
 ) {
     match body {
@@ -249,27 +268,32 @@ fn collect_projection_types(
                     _ => continue,
                 };
                 if let Some(name) = name
-                    && let Some(data_type) = infer_expression_type(expr, context)
+                    && let Some(data_type) =
+                        infer_expression_type(expr, context, json, timestamp_mapping)
                 {
                     found.push((name, data_type));
                 }
             }
             for from in &select.from {
-                collect_table_aliases(from, context, found);
+                collect_table_aliases(from, context, json, timestamp_mapping, found);
                 for join in &from.joins {
-                    collect_derived_aliases(&join.relation, context, found);
+                    collect_derived_aliases(&join.relation, context, json, timestamp_mapping, found);
                 }
             }
         }
-        SetExpr::Query(query) => collect_projection_types(&query.body, context, found),
+        SetExpr::Query(query) => {
+            collect_projection_types(&query.body, context, json, timestamp_mapping, found)
+        }
         SetExpr::SetOperation { left, right, .. } => {
-            collect_projection_types(left, context, found);
-            collect_projection_types(right, context, found);
+            collect_projection_types(left, context, json, timestamp_mapping, found);
+            collect_projection_types(right, context, json, timestamp_mapping, found);
         }
         SetExpr::Values(values) => {
             if let Some(first) = values.rows.first() {
                 for (index, expr) in first.iter().enumerate() {
-                    if let Some(data_type) = infer_expression_type(expr, context) {
+                    if let Some(data_type) =
+                        infer_expression_type(expr, context, json, timestamp_mapping)
+                    {
                         found.push((format!("COLUMN{}", index + 1), data_type));
                     }
                 }
@@ -282,14 +306,18 @@ fn collect_projection_types(
 fn collect_table_aliases(
     table: &TableWithJoins,
     context: &BoolContext,
+    json: &JsonContext,
+    timestamp_mapping: TimestampTypeMapping,
     found: &mut Vec<(String, SnowflakeType)>,
 ) {
-    collect_derived_aliases(&table.relation, context, found);
+    collect_derived_aliases(&table.relation, context, json, timestamp_mapping, found);
 }
 
 fn collect_derived_aliases(
     factor: &TableFactor,
     context: &BoolContext,
+    json: &JsonContext,
+    timestamp_mapping: TimestampTypeMapping,
     found: &mut Vec<(String, SnowflakeType)>,
 ) {
     match factor {
@@ -303,7 +331,7 @@ fn collect_derived_aliases(
                 .iter()
                 .map(|column| column.name.value.as_str())
                 .collect();
-            let types = source_column_types(&subquery.body, context);
+            let types = source_column_types(&subquery.body, context, json, timestamp_mapping);
             for (name, data_type) in names.into_iter().zip(types) {
                 if let Some(data_type) = data_type {
                     found.push((name.to_string(), data_type));
@@ -313,9 +341,9 @@ fn collect_derived_aliases(
         TableFactor::NestedJoin {
             table_with_joins, ..
         } => {
-            collect_table_aliases(table_with_joins, context, found);
+            collect_table_aliases(table_with_joins, context, json, timestamp_mapping, found);
             for join in &table_with_joins.joins {
-                collect_derived_aliases(&join.relation, context, found);
+                collect_derived_aliases(&join.relation, context, json, timestamp_mapping, found);
             }
         }
         _ => {}
@@ -324,7 +352,12 @@ fn collect_derived_aliases(
 
 /// The type of each output column of a query body, by position. Empty when a
 /// wildcard makes the positions unknown, so an alias list is never misapplied.
-fn source_column_types(body: &SetExpr, context: &BoolContext) -> Vec<Option<SnowflakeType>> {
+fn source_column_types(
+    body: &SetExpr,
+    context: &BoolContext,
+    json: &JsonContext,
+    timestamp_mapping: TimestampTypeMapping,
+) -> Vec<Option<SnowflakeType>> {
     match body {
         SetExpr::Select(select) => {
             if select
@@ -339,16 +372,16 @@ fn source_column_types(body: &SetExpr, context: &BoolContext) -> Vec<Option<Snow
                 .iter()
                 .map(|item| match item {
                     SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => {
-                        infer_expression_type(expr, context)
+                        infer_expression_type(expr, context, json, timestamp_mapping)
                     }
                     _ => None,
                 })
                 .collect()
         }
-        SetExpr::Query(query) => source_column_types(&query.body, context),
+        SetExpr::Query(query) => source_column_types(&query.body, context, json, timestamp_mapping),
         SetExpr::SetOperation { left, right, .. } => {
-            let left = source_column_types(left, context);
-            let right = source_column_types(right, context);
+            let left = source_column_types(left, context, json, timestamp_mapping);
+            let right = source_column_types(right, context, json, timestamp_mapping);
             left.into_iter()
                 .enumerate()
                 .map(|(index, data_type)| {
@@ -362,7 +395,7 @@ fn source_column_types(body: &SetExpr, context: &BoolContext) -> Vec<Option<Snow
             .map(|first| {
                 first
                     .iter()
-                    .map(|expr| infer_expression_type(expr, context))
+                    .map(|expr| infer_expression_type(expr, context, json, timestamp_mapping))
                     .collect()
             })
             .unwrap_or_default(),
@@ -381,9 +414,16 @@ fn projection_name(expr: &Expr) -> Option<String> {
 /// The type of a projection expression, keeping a literal's precision/length or
 /// a column's declared type where it is known; only a computed expression falls
 /// back to the family's default.
-fn infer_expression_type(expr: &Expr, context: &BoolContext) -> Option<SnowflakeType> {
+fn infer_expression_type(
+    expr: &Expr,
+    context: &BoolContext,
+    json: &JsonContext,
+    timestamp_mapping: TimestampTypeMapping,
+) -> Option<SnowflakeType> {
     match expr {
-        Expr::Nested(inner) => return infer_expression_type(inner, context),
+        Expr::Nested(inner) => {
+            return infer_expression_type(inner, context, json, timestamp_mapping);
+        }
         Expr::Identifier(ident) => return context.column_type(&ident.value).cloned(),
         Expr::CompoundIdentifier(parts) => {
             return parts
@@ -393,14 +433,21 @@ fn infer_expression_type(expr: &Expr, context: &BoolContext) -> Option<Snowflake
         }
         Expr::Cast { data_type, .. } => {
             if let Ok(data_type) = SnowflakeType::from_sql(data_type) {
-                return Some(data_type);
+                // An unbounded cast string is `VARCHAR(134217728)` on live, not
+                // the column default the catalog spells `Text { length: None }`.
+                return Some(match data_type {
+                    SnowflakeType::Text { length: None } => SnowflakeType::Text {
+                        length: Some(MAX_VARCHAR_LENGTH),
+                    },
+                    other => other,
+                });
             }
         }
         Expr::Value(value) => return literal_type(&value.value),
         Expr::UnaryOp {
             op: UnaryOperator::Plus | UnaryOperator::Minus,
             expr,
-        } => return infer_expression_type(expr, context),
+        } => return infer_expression_type(expr, context, json, timestamp_mapping),
         _ => {}
     }
     let probe = BoolVisitor {
@@ -418,7 +465,7 @@ fn infer_expression_type(expr: &Expr, context: &BoolContext) -> Option<Snowflake
             scale: 0,
         })
     } else {
-        None
+        super::try_cast_rules::expression_type(expr, json, timestamp_mapping)
     }
 }
 
@@ -1127,18 +1174,8 @@ impl BoolVisitor<'_> {
 
     fn column_label(&self, name: &str) -> String {
         match self.context.column_type(name) {
-            Some(SnowflakeType::Integer) => "NUMBER(38,0)".to_string(),
-            Some(SnowflakeType::Number { precision, scale }) => {
-                format!("NUMBER({precision},{scale})")
-            }
-            Some(SnowflakeType::Float) => "FLOAT".to_string(),
-            Some(SnowflakeType::Text {
-                length: Some(length),
-            }) => format!("VARCHAR({length})"),
-            Some(SnowflakeType::Text { length: None }) => "VARCHAR(16777216)".to_string(),
-            Some(data_type) => type_label(data_type).to_string(),
-            None if self.context.is_conflicting_column(name) => "UNKNOWN".to_string(),
-            None => "VARCHAR".to_string(),
+            Some(data_type) => data_type.sql_type(),
+            None => "UNKNOWN".to_string(),
         }
     }
 
@@ -1480,24 +1517,6 @@ fn is_comparison(op: &BinaryOperator) -> bool {
     )
 }
 
-fn type_label(data_type: &SnowflakeType) -> &'static str {
-    match data_type {
-        SnowflakeType::Integer | SnowflakeType::Number { .. } | SnowflakeType::Float => "NUMBER",
-        SnowflakeType::Text { .. } => "VARCHAR",
-        SnowflakeType::Boolean => "BOOLEAN",
-        SnowflakeType::Binary { .. } => "BINARY",
-        SnowflakeType::Date => "DATE",
-        SnowflakeType::Time { .. } => "TIME",
-        SnowflakeType::TimestampNtz { .. } => "TIMESTAMP_NTZ",
-        SnowflakeType::TimestampLtz { .. } => "TIMESTAMP_LTZ",
-        SnowflakeType::TimestampTz { .. } => "TIMESTAMP_TZ",
-        SnowflakeType::Variant => "VARIANT",
-        SnowflakeType::Object => "OBJECT",
-        SnowflakeType::Array => "ARRAY",
-        SnowflakeType::Geography => "GEOGRAPHY",
-        SnowflakeType::Geometry => "GEOMETRY",
-    }
-}
 
 fn is_numeric_snowflake_type(data_type: &SnowflakeType) -> bool {
     matches!(
