@@ -6541,6 +6541,399 @@ struct HiddenOrderColumn {
     hidden_expr: Expr,
 }
 
+/// One projected expression a `DISTINCT` sort key may read.
+struct SelectedOrderExpression {
+    canonical: String,
+    output: Option<Ident>,
+}
+
+/// The row sources a `DISTINCT` sort key resolves against. A qualified source
+/// reference and its unqualified spelling name the same column; two different
+/// source qualifiers name two different columns.
+struct DistinctOrderScope<'a> {
+    sources: &'a [OrderSource],
+    relations: Option<&'a [Relation]>,
+}
+
+impl DistinctOrderScope<'_> {
+    fn relation_for(&self, source: &OrderSource) -> Option<&Relation> {
+        self.relations?.iter().find(|relation| {
+            relation
+                .qualifier
+                .as_deref()
+                .is_some_and(|qualifier| qualifier.eq_ignore_ascii_case(&source.qualifier))
+        })
+    }
+
+    fn source_has_column(&self, source: &OrderSource, column: &str) -> Option<bool> {
+        let relation = self.relation_for(source)?;
+        Some(
+            relation
+                .columns
+                .iter()
+                .any(|candidate| candidate.eq_ignore_ascii_case(column)),
+        )
+    }
+
+    fn column_key(
+        &self,
+        qualifier: Option<&Ident>,
+        column: &Ident,
+        aliases: Option<&HashSet<String>>,
+    ) -> String {
+        let column = column.value.to_lowercase();
+        if let Some(qualifier) = qualifier {
+            let qualifier = qualifier.value.to_lowercase();
+            if self
+                .sources
+                .iter()
+                .any(|source| source.qualifier == qualifier)
+            {
+                return format!("{qualifier}\u{1f}{column}");
+            }
+            return format!("?{qualifier}\u{1f}{column}");
+        }
+        // A bare name in `ORDER BY` resolves to a select-list alias before the
+        // row source, so it is not the same key as a selected source column.
+        if aliases.is_some_and(|aliases| aliases.contains(&column)) {
+            return format!("@alias\u{1f}{column}");
+        }
+        let mut owners = self
+            .sources
+            .iter()
+            .filter(|source| self.source_has_column(source, &column) == Some(true));
+        if let Some(owner) = owners.next()
+            && owners.next().is_none()
+        {
+            return format!("{}\u{1f}{column}", owner.qualifier);
+        }
+        if self.relations.is_none() && self.sources.len() == 1 {
+            return format!("{}\u{1f}{column}", self.sources[0].qualifier);
+        }
+        format!("?\u{1f}{column}")
+    }
+
+    fn canonical(&self, expr: &Expr, aliases: Option<&HashSet<String>>) -> String {
+        let mut normalized = expr.clone();
+        let _ = normalized.visit(&mut CanonicalOrderExpr {
+            scope: self,
+            aliases,
+        });
+        normalized.to_string()
+    }
+
+    /// The Snowflake spelling of a sort key that names one source column
+    /// (`T.A`), or `None` when the expression is not such a reference.
+    fn source_reference_display(&self, expr: &Expr) -> Option<String> {
+        match expr {
+            Expr::Identifier(ident) => {
+                let column = ident.value.to_lowercase();
+                let source = self
+                    .sources
+                    .iter()
+                    .find(|source| self.source_has_column(source, &column) == Some(true));
+                if let Some(source) = source {
+                    return Some(format!(
+                        "{}.{}",
+                        ident::display_ident(&source.alias),
+                        ident::display_ident(ident)
+                    ));
+                }
+                if self.relations.is_none() && self.sources.len() == 1 {
+                    return Some(format!(
+                        "{}.{}",
+                        ident::display_ident(&self.sources[0].alias),
+                        ident::display_ident(ident)
+                    ));
+                }
+                None
+            }
+            Expr::CompoundIdentifier(parts) if parts.len() >= 2 => {
+                let qualifier = &parts[parts.len() - 2];
+                let column = &parts[parts.len() - 1];
+                let source = self
+                    .sources
+                    .iter()
+                    .find(|source| source.qualifier == qualifier.value.to_lowercase())?;
+                if let Some(relation) = self.relation_for(source)
+                    && !relation
+                        .columns
+                        .iter()
+                        .any(|candidate| candidate.eq_ignore_ascii_case(&column.value))
+                {
+                    return None;
+                }
+                Some(format!(
+                    "{}.{}",
+                    ident::display_ident(qualifier),
+                    ident::display_ident(column)
+                ))
+            }
+            _ => None,
+        }
+    }
+}
+
+struct CanonicalOrderExpr<'a, 'b, 'c> {
+    scope: &'a DistinctOrderScope<'b>,
+    aliases: Option<&'c HashSet<String>>,
+}
+
+impl VisitorMut for CanonicalOrderExpr<'_, '_, '_> {
+    type Break = ();
+
+    fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        while let Expr::Nested(inner) = expr {
+            *expr = (**inner).clone();
+        }
+        match expr {
+            Expr::Identifier(ident) => {
+                let key = self.scope.column_key(None, ident, self.aliases);
+                ident.value = key;
+                ident.quote_style = None;
+            }
+            Expr::CompoundIdentifier(parts) if parts.len() >= 2 => {
+                let qualifier = parts[parts.len() - 2].clone();
+                let column = parts[parts.len() - 1].clone();
+                let key = self
+                    .scope
+                    .column_key(Some(&qualifier), &column, self.aliases);
+                let mut ident = Ident::new(key);
+                ident.quote_style = None;
+                *expr = Expr::Identifier(ident);
+            }
+            Expr::Function(function) => {
+                for part in &mut function.name.0 {
+                    if let ObjectNamePart::Identifier(ident) = part {
+                        ident.value = ident.value.to_lowercase();
+                        ident.quote_style = None;
+                    }
+                }
+            }
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+struct DistinctOrderBy<'a, 'b, 'c> {
+    scope: &'a DistinctOrderScope<'b>,
+    selected: &'c [SelectedOrderExpression],
+    aliases: &'c HashSet<String>,
+    single_row_aggregate: bool,
+    nesting: usize,
+    skip_aggregates: usize,
+    error: Option<EmulatorError>,
+}
+
+impl DistinctOrderBy<'_, '_, '_> {
+    fn matching_selected(&self, expr: &Expr) -> Option<&SelectedOrderExpression> {
+        let canonical = self.scope.canonical(expr, Some(self.aliases));
+        self.selected
+            .iter()
+            .find(|selected| selected.canonical == canonical)
+    }
+}
+
+impl VisitorMut for DistinctOrderBy<'_, '_, '_> {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, _query: &mut Query) -> ControlFlow<()> {
+        self.nesting += 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _query: &mut Query) -> ControlFlow<()> {
+        self.nesting -= 1;
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        if self.error.is_some() {
+            return ControlFlow::Break(());
+        }
+        if self.nesting > 0 || self.skip_aggregates > 0 {
+            return ControlFlow::Continue(());
+        }
+        if let Some(selected) = self.matching_selected(expr) {
+            if let Some(output) = selected.output.clone() {
+                *expr = Expr::Identifier(output);
+            }
+            return ControlFlow::Continue(());
+        }
+        if let Expr::Function(function) = expr {
+            if function.over.is_some() {
+                self.error = Some(super::correlated_rewrite::invalid_order_by(expr));
+                return ControlFlow::Break(());
+            }
+            if is_aggregate_name(&last_ident_key(&function.name)) {
+                self.skip_aggregates += 1;
+                return ControlFlow::Continue(());
+            }
+        }
+        if matches!(
+            expr,
+            Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. }
+        ) {
+            self.error = Some(super::correlated_rewrite::invalid_order_by(expr));
+            return ControlFlow::Break(());
+        }
+        match expr {
+            Expr::Identifier(ident) => {
+                if self.aliases.contains(&ident.value.to_lowercase()) {
+                    return ControlFlow::Continue(());
+                }
+                if let Some(display) = self.scope.source_reference_display(expr) {
+                    if self.single_row_aggregate {
+                        *expr = Expr::Value(Value::Null.into());
+                        return ControlFlow::Continue(());
+                    }
+                    self.error = Some(super::correlated_rewrite::invalid_order_by_text(display));
+                    return ControlFlow::Break(());
+                }
+            }
+            Expr::CompoundIdentifier(_) => {
+                if let Some(display) = self.scope.source_reference_display(expr) {
+                    if self.single_row_aggregate {
+                        *expr = Expr::Value(Value::Null.into());
+                        return ControlFlow::Continue(());
+                    }
+                    self.error = Some(super::correlated_rewrite::invalid_order_by_text(display));
+                    return ControlFlow::Break(());
+                }
+            }
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        if self.nesting == 0
+            && self.skip_aggregates > 0
+            && matches!(expr, Expr::Function(function)
+                if function.over.is_none()
+                    && is_aggregate_name(&last_ident_key(&function.name)))
+        {
+            self.skip_aggregates -= 1;
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// Rewrite a `DISTINCT` query's sort keys against its select-list expressions.
+///
+/// Live resolves a qualified sort key by source column and accepts it when the
+/// select list supplies that expression (or an expression built from it), even
+/// under an alias of the same name; `SELECT DISTINCT a AS a ... ORDER BY t.a`
+/// therefore sorts, while `SELECT DISTINCT -a AS a ... ORDER BY t.a` is `002024`
+/// because the select list projects `-a`, not `a`. Replacing the matched
+/// subexpression with the output name also keeps DataFusion from demanding the
+/// missing source column in its own `DISTINCT` check.
+fn rewrite_distinct_order_by(
+    select: &Select,
+    expressions: &mut [OrderByExpr],
+    sources: &[OrderSource],
+    relations: Option<&[Relation]>,
+) -> Result<(), EmulatorError> {
+    if select.projection.iter().any(is_plain_wildcard_item) {
+        return Ok(());
+    }
+    let scope = DistinctOrderScope { sources, relations };
+    let mut selected = Vec::new();
+    let mut aliases = HashSet::new();
+    for item in &select.projection {
+        match item {
+            SelectItem::ExprWithAlias { expr, alias } => {
+                aliases.insert(alias.value.to_lowercase());
+                selected.push(SelectedOrderExpression {
+                    canonical: scope.canonical(expr, None),
+                    output: Some(alias.clone()),
+                });
+            }
+            SelectItem::UnnamedExpr(expr) => {
+                let output = match expr {
+                    Expr::Identifier(ident) => Some(ident.clone()),
+                    Expr::CompoundIdentifier(parts) => parts.last().cloned(),
+                    _ => None,
+                };
+                if let Some(output) = &output {
+                    aliases.insert(output.value.to_lowercase());
+                }
+                selected.push(SelectedOrderExpression {
+                    canonical: scope.canonical(expr, None),
+                    output,
+                });
+            }
+            _ => return Ok(()),
+        }
+    }
+    if selected.is_empty() {
+        return Ok(());
+    }
+    // A repeated output name cannot be referenced by name; leaving a matched
+    // sort key as written avoids turning `ORDER BY t.a` into the ambiguous `a`
+    // of `SELECT a, -a AS a`.
+    let mut output_counts: HashMap<String, usize> = HashMap::new();
+    for expression in &selected {
+        if let Some(output) = &expression.output {
+            *output_counts
+                .entry(output.value.to_lowercase())
+                .or_default() += 1;
+        }
+    }
+    for expression in &mut selected {
+        if expression.output.as_ref().is_some_and(|output| {
+            output_counts
+                .get(&output.value.to_lowercase())
+                .copied()
+                .unwrap_or(0)
+                > 1
+        }) {
+            expression.output = None;
+        }
+    }
+    let single_row_aggregate = is_single_row_aggregate(select);
+    for expression in expressions.iter_mut() {
+        let mut visitor = DistinctOrderBy {
+            scope: &scope,
+            selected: &selected,
+            aliases: &aliases,
+            single_row_aggregate,
+            nesting: 0,
+            skip_aggregates: 0,
+            error: None,
+        };
+        let _ = expression.expr.visit(&mut visitor);
+        if let Some(error) = visitor.error {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+fn is_single_row_aggregate(select: &Select) -> bool {
+    (match &select.group_by {
+        GroupByExpr::Expressions(expressions, _) => expressions.is_empty(),
+        GroupByExpr::All(_) => select.projection.iter().all(projection_has_aggregate),
+    }) && (select.having.is_some() || select.projection.iter().any(projection_has_aggregate))
+}
+
+fn order_by_error_display(expr: &Expr, sources: &[OrderSource]) -> String {
+    match expr {
+        Expr::CompoundIdentifier(parts) if parts.len() >= 2 => format!(
+            "{}.{}",
+            ident::display_ident(&parts[parts.len() - 2]),
+            ident::display_ident(&parts[parts.len() - 1])
+        ),
+        Expr::Identifier(ident) if sources.len() == 1 => format!(
+            "{}.{}",
+            ident::display_ident(&sources[0].alias),
+            ident::display_ident(ident)
+        ),
+        _ => expr.to_string(),
+    }
+}
+
 /// Keep a qualified `ORDER BY` source column distinct from a select-list alias of
 /// the same name by carrying the value as a hidden column of the row source.
 ///
@@ -6567,6 +6960,17 @@ async fn hoist_shadowed_order_by(
     if expressions.is_empty() {
         return Ok(());
     }
+    let sources = order_sources(select);
+    if sources.is_empty() {
+        return Ok(());
+    }
+    if select.distinct.is_some() {
+        if select.projection.iter().any(is_plain_wildcard_item) {
+            let _ = expand_plain_wildcards(session, select, scope).await;
+        }
+        let relations = from_columns(session, &select.from, scope).await;
+        return rewrite_distinct_order_by(select, expressions, &sources, relations.as_deref());
+    }
     let output_names: HashSet<String> = select
         .projection
         .iter()
@@ -6578,17 +6982,8 @@ async fn hoist_shadowed_order_by(
     if output_names.is_empty() {
         return Ok(());
     }
-    let sources = order_sources(select);
-    if sources.is_empty() {
+    if shadowed_sort_expr(expressions, &output_names, &sources).is_none() {
         return Ok(());
-    }
-    let Some(first_match) = shadowed_sort_expr(expressions, &output_names, &sources) else {
-        return Ok(());
-    };
-    if select.distinct.is_some() {
-        return Err(super::correlated_rewrite::invalid_order_by(
-            &expressions[first_match].expr,
-        ));
     }
     if select.projection.iter().any(is_plain_wildcard_item)
         && !expand_plain_wildcards(session, select, scope).await
@@ -6646,11 +7041,7 @@ async fn hoist_shadowed_order_by(
     // An aggregate with no grouping key returns one row, so live accepts a
     // qualified source sort key there; a constant sort key leaves that shape
     // valid for DataFusion without changing the single row.
-    let single_row_aggregate = match &select.group_by {
-        GroupByExpr::Expressions(expressions, _) => expressions.is_empty(),
-        GroupByExpr::All(_) => select.projection.iter().all(projection_has_aggregate),
-    } && (select.having.is_some()
-        || select.projection.iter().any(projection_has_aggregate));
+    let single_row_aggregate = is_single_row_aggregate(select);
     if single_row_aggregate {
         for expression in expressions.iter_mut() {
             let _ = expression.expr.visit(&mut HiddenOrderToNull { nesting: 0 });
@@ -6665,8 +7056,9 @@ async fn hoist_shadowed_order_by(
             };
             let _ = expression.expr.visit(&mut checker);
             if checker.found {
-                return Err(super::correlated_rewrite::invalid_order_by(
-                    originals.get(index).unwrap_or(&expression.expr),
+                let offending = originals.get(index).unwrap_or(&expression.expr);
+                return Err(super::correlated_rewrite::invalid_order_by_text(
+                    order_by_error_display(offending, &sources),
                 ));
             }
         }

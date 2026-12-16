@@ -551,6 +551,46 @@ impl EmulatorError {
     }
 }
 
+/// DataFusion's `ORDER BY` planning errors that live reports as Snowflake's
+/// `002024 (42601)` `[…] is not a valid order by expression`: a `DISTINCT` sort
+/// key missing from the select list, and an ungrouped sort key in an aggregating
+/// query. The expression is folded the way live echoes the resolved name.
+fn datafusion_order_by_error(error: &DataFusionError) -> Option<EmulatorError> {
+    let text = error.to_string();
+    let invalid = |expression: &str| EmulatorError::Compile {
+        code: "002024",
+        sql_state: "42601",
+        message: format!(
+            "[{}] is not a valid order by expression",
+            expression.to_uppercase()
+        ),
+    };
+    let distinct = "For SELECT DISTINCT, ORDER BY expressions ";
+    if let Some(start) = text.find(distinct) {
+        let rest = &text[start + distinct.len()..];
+        if let Some(end) = rest.find(" must appear in select list") {
+            let expression = rest[..end].trim();
+            if !expression.is_empty() {
+                return Some(invalid(expression));
+            }
+        }
+    }
+    let grouped = "Column in ORDER BY must be in GROUP BY or an aggregate function";
+    if let Some(start) = text.find(grouped) {
+        let rest = &text[start + grouped.len()..];
+        if let Some(open) = rest.find("column \"") {
+            let after = &rest[open + "column \"".len()..];
+            if let Some(end) = after.find('"') {
+                let expression = after[..end].trim();
+                if !expression.is_empty() {
+                    return Some(invalid(expression));
+                }
+            }
+        }
+    }
+    None
+}
+
 impl From<DataFusionError> for EmulatorError {
     /// Keep emulator errors raised inside a UDF (`DataFusionError::External`
     /// carries them out of the execution engine), and keep the *cause* behind a
@@ -576,6 +616,9 @@ impl From<DataFusionError> for EmulatorError {
                 sql_state: "42601",
                 message: message.to_string(),
             };
+        }
+        if let Some(error) = datafusion_order_by_error(&error) {
+            return error;
         }
         match error {
             DataFusionError::External(inner) => match inner.downcast::<EmulatorError>() {

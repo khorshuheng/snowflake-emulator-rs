@@ -94,10 +94,16 @@ fn unsupported_subquery() -> EmulatorError {
 /// select list, and live names the offending expression rather than evaluating
 /// it.
 pub(crate) fn invalid_order_by(expr: &Expr) -> EmulatorError {
+    invalid_order_by_text(expr.to_string())
+}
+
+/// [`invalid_order_by`] for a caller that already resolved the Snowflake spelling
+/// of the offending reference (for example `[T.A]` rather than `[t.a]`).
+pub(crate) fn invalid_order_by_text(display: String) -> EmulatorError {
     EmulatorError::Compile {
         code: "002024",
         sql_state: "42601",
-        message: format!("[{}] is not a valid order by expression", expr),
+        message: format!("[{display}] is not a valid order by expression"),
     }
 }
 

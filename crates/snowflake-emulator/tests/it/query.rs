@@ -388,6 +388,278 @@ async fn a_qualified_order_by_reads_the_source_column_under_a_shadowing_alias() 
 }
 
 #[tokio::test]
+async fn distinct_qualified_order_by_resolves_against_the_select_list() {
+    let mut harness = Harness::new().await;
+    let t = "(VALUES (1, 10), (1, 20), (2, 5), (3, 7)) AS t(a, b)";
+
+    // Live binds a qualified sort key by source column and accepts it under
+    // DISTINCT when the select list supplies that expression, even when the
+    // alias repeats the column name.
+    let accepted: Vec<(String, Vec<&str>)> = vec![
+        (
+            format!("SELECT DISTINCT a AS a FROM {t} ORDER BY t.a"),
+            vec!["1", "2", "3"],
+        ),
+        (
+            format!("SELECT DISTINCT a AS a FROM {t} ORDER BY t.a DESC"),
+            vec!["3", "2", "1"],
+        ),
+        (
+            format!("SELECT DISTINCT t.a AS a FROM {t} ORDER BY t.a"),
+            vec!["1", "2", "3"],
+        ),
+        (
+            format!("SELECT DISTINCT a AS x FROM {t} ORDER BY t.a"),
+            vec!["1", "2", "3"],
+        ),
+        (
+            format!("SELECT DISTINCT a AS a FROM {t} ORDER BY t.a + 0"),
+            vec!["1", "2", "3"],
+        ),
+        (
+            format!("SELECT DISTINCT a AS a FROM {t} ORDER BY t.a * 2"),
+            vec!["1", "2", "3"],
+        ),
+        (
+            format!("SELECT DISTINCT a AS a FROM {t} ORDER BY -t.a"),
+            vec!["3", "2", "1"],
+        ),
+        (
+            format!("SELECT DISTINCT -a AS a FROM {t} ORDER BY -t.a"),
+            vec!["-3", "-2", "-1"],
+        ),
+        // The bare alias in an ORDER BY expression resolves before the source,
+        // so `-a` is the negation of the output alias here.
+        (
+            format!("SELECT DISTINCT -a AS a FROM {t} ORDER BY -a"),
+            vec!["-1", "-2", "-3"],
+        ),
+        (
+            format!("SELECT DISTINCT a AS a FROM {t} ORDER BY a"),
+            vec!["1", "2", "3"],
+        ),
+        (
+            format!("SELECT DISTINCT a AS a FROM {t} ORDER BY t.a LIMIT 2"),
+            vec!["1", "2"],
+        ),
+        (
+            format!("SELECT DISTINCT a AS a FROM {t} ORDER BY t.a FETCH FIRST 2 ROWS ONLY"),
+            vec!["1", "2"],
+        ),
+        (
+            format!("SELECT DISTINCT TOP 2 a AS a FROM {t} ORDER BY t.a"),
+            vec!["1", "2"],
+        ),
+        (
+            format!("SELECT DISTINCT TOP 2 a AS a FROM {t} ORDER BY t.a DESC"),
+            vec!["3", "2"],
+        ),
+        (
+            format!("SELECT DISTINCT a + 1 AS a FROM {t} ORDER BY t.a + 1"),
+            vec!["2", "3", "4"],
+        ),
+        (
+            format!("SELECT DISTINCT a + 1 AS x FROM {t} ORDER BY a + 1"),
+            vec!["2", "3", "4"],
+        ),
+        (
+            format!("SELECT DISTINCT a + 1 AS x FROM {t} ORDER BY t.a + 1"),
+            vec!["2", "3", "4"],
+        ),
+        (
+            format!("SELECT DISTINCT a * 2 AS x FROM {t} ORDER BY a * 2"),
+            vec!["2", "4", "6"],
+        ),
+        (
+            format!("SELECT DISTINCT a * 2 AS x FROM {t} ORDER BY t.a * 2"),
+            vec!["2", "4", "6"],
+        ),
+        (
+            format!("SELECT DISTINCT a * 2 AS x FROM {t} ORDER BY a * 2 + 1"),
+            vec!["2", "4", "6"],
+        ),
+        (
+            format!("SELECT DISTINCT a + 1 FROM {t} ORDER BY t.a + 1"),
+            vec!["2", "3", "4"],
+        ),
+        (
+            format!(
+                "SELECT DISTINCT CAST(a AS VARCHAR) AS a FROM {t} ORDER BY CAST(t.a AS VARCHAR)"
+            ),
+            vec!["1", "2", "3"],
+        ),
+        (
+            format!(
+                "SELECT DISTINCT UPPER(TO_VARCHAR(a)) AS a FROM {t} \
+                 ORDER BY UPPER(TO_VARCHAR(t.a))"
+            ),
+            vec!["1", "2", "3"],
+        ),
+        (
+            format!("SELECT DISTINCT a AS x FROM {t} ORDER BY t.a + x"),
+            vec!["1", "2", "3"],
+        ),
+        (
+            format!("SELECT DISTINCT a AS a, b FROM {t} ORDER BY t.a + 0"),
+            vec!["1", "1", "2", "3"],
+        ),
+        (
+            format!("SELECT DISTINCT a AS a FROM (SELECT a, b FROM {t}) AS u ORDER BY u.a"),
+            vec!["1", "2", "3"],
+        ),
+        (
+            format!("WITH c AS (SELECT * FROM {t}) SELECT DISTINCT a AS a FROM c ORDER BY c.a"),
+            vec!["1", "2", "3"],
+        ),
+        (
+            format!(
+                "WITH c(a, b) AS (SELECT * FROM {t}) \
+                 SELECT DISTINCT a AS a FROM c ORDER BY c.a"
+            ),
+            vec!["1", "2", "3"],
+        ),
+        (
+            format!("SELECT DISTINCT -MAX(a) AS a FROM {t} ORDER BY t.a"),
+            vec!["-3"],
+        ),
+        (
+            format!("SELECT DISTINCT MAX(a) AS a FROM {t} GROUP BY ALL ORDER BY t.a"),
+            vec!["3"],
+        ),
+    ];
+    for (sql, expected) in accepted {
+        let result = harness.exec(&sql).await;
+        assert_eq!(rows_of(&result, 0), expected, "{sql}");
+    }
+
+    // A wildcard carries every source column, so the qualified key stays valid
+    // even beside an alias repeating its name.
+    let result = harness
+        .exec(&format!("SELECT DISTINCT *, -a AS a FROM {t} ORDER BY t.a"))
+        .await;
+    assert_eq!(
+        rows(&result),
+        vec![
+            vec!["1", "10", "-1"],
+            vec!["1", "20", "-1"],
+            vec!["2", "5", "-2"],
+            vec!["3", "7", "-3"],
+        ]
+    );
+
+    // The sort key must be an expression the select list supplies; live names
+    // the first offending source reference, folded and qualified.
+    let rejected: Vec<(String, &str)> = vec![
+        (
+            format!("SELECT DISTINCT -a AS a FROM {t} ORDER BY t.a"),
+            "T.A",
+        ),
+        (
+            format!("SELECT DISTINCT a + 1 AS a FROM {t} ORDER BY t.a"),
+            "T.A",
+        ),
+        (
+            format!("SELECT DISTINCT CAST(a AS VARCHAR) AS a FROM {t} ORDER BY t.a"),
+            "T.A",
+        ),
+        (
+            format!("SELECT DISTINCT a AS a FROM {t} ORDER BY t.b"),
+            "T.B",
+        ),
+        (format!("SELECT DISTINCT a FROM {t} ORDER BY t.b"), "T.B"),
+        (format!("SELECT DISTINCT a AS a FROM {t} ORDER BY b"), "T.B"),
+        (
+            format!("SELECT DISTINCT a AS a FROM {t} ORDER BY b + 0"),
+            "T.B",
+        ),
+        (
+            format!("SELECT DISTINCT a AS a FROM {t} ORDER BY t.a + t.b"),
+            "T.B",
+        ),
+        (
+            format!("SELECT DISTINCT a AS a FROM {t} ORDER BY t.a, t.b"),
+            "T.B",
+        ),
+        (
+            format!("SELECT DISTINCT a AS a FROM {t} ORDER BY t.a, b"),
+            "T.B",
+        ),
+        (
+            format!("SELECT DISTINCT a AS a FROM {t} ORDER BY a + b"),
+            "T.B",
+        ),
+        (
+            format!("SELECT DISTINCT a + 1 AS x FROM {t} ORDER BY t.a"),
+            "T.A",
+        ),
+        (
+            format!("SELECT DISTINCT a + 1 AS x FROM {t} ORDER BY t.a * 2"),
+            "T.A",
+        ),
+        (
+            format!("SELECT DISTINCT a + 1 FROM {t} ORDER BY t.a"),
+            "T.A",
+        ),
+        (
+            format!("SELECT MAX(a) AS m FROM {t} GROUP BY b ORDER BY t.a"),
+            "T.A",
+        ),
+        (
+            format!("SELECT b AS x FROM {t} GROUP BY b ORDER BY t.a"),
+            "T.A",
+        ),
+        (
+            format!("SELECT b AS b FROM {t} GROUP BY b ORDER BY t.a"),
+            "T.A",
+        ),
+    ];
+    for (sql, expression) in rejected {
+        let error = harness.try_exec(&sql).await.expect_err(&sql);
+        assert_eq!(error.code(), "002024", "{sql}: {error}");
+        assert_eq!(
+            error.to_string(),
+            format!("SQL compilation error: [{expression}] is not a valid order by expression"),
+            "{sql}"
+        );
+    }
+
+    // A window function is only a valid DISTINCT sort key when it is projected.
+    let sql = format!("SELECT DISTINCT a AS a FROM {t} ORDER BY ROW_NUMBER() OVER (ORDER BY a)");
+    let error = harness.try_exec(&sql).await.expect_err(&sql);
+    assert_eq!(error.code(), "002024", "{sql}: {error}");
+    assert!(
+        error.to_string().contains("ROW_NUMBER() OVER"),
+        "{sql}: {error}"
+    );
+
+    // A different source qualifier names a different column.
+    let two = "(VALUES (1, 10), (2, 20)) AS t(a, b), \
+               (VALUES (2, 5), (3, 7)) AS u(a, b)";
+    let result = harness
+        .exec(&format!("SELECT DISTINCT t.a AS a FROM {two} ORDER BY t.a"))
+        .await;
+    assert_eq!(rows_of(&result, 0), vec!["1", "2"]);
+    for (sql, expression) in [
+        (
+            format!("SELECT DISTINCT t.a AS a FROM {two} ORDER BY u.a"),
+            "U.A",
+        ),
+        (
+            format!("SELECT MAX(t.a) AS m FROM {two} GROUP BY u.a ORDER BY t.a"),
+            "T.A",
+        ),
+    ] {
+        let error = harness.try_exec(&sql).await.expect_err(&sql);
+        assert_eq!(error.code(), "002024", "{sql}: {error}");
+        assert_eq!(
+            error.to_string(),
+            format!("SQL compilation error: [{expression}] is not a valid order by expression"),
+            "{sql}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_set_operation_order_by_cannot_name_a_branch_source() {
     let mut harness = Harness::new().await;
     let prefix = "SELECT -a AS a FROM (VALUES (1), (2)) AS t(a) \
