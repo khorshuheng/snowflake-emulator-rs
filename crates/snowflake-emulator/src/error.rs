@@ -23,6 +23,27 @@ pub enum EmulatorError {
     TableNotFound(String),
     #[error("View '{0}' does not exist or not authorized.")]
     ViewNotFound(String),
+    /// A procedure named by `DROP`/`DESCRIBE`/`ALTER`.
+    #[error("Procedure '{0}' does not exist or not authorized.")]
+    ProcedureNotFound(String),
+    /// `CALL` naming a procedure that does not match any overload.
+    #[error("SQL compilation error:\nUnknown function {0}.")]
+    UnknownProcedure(String),
+    /// `CREATE PROCEDURE` whose overloads would be ambiguous.
+    #[error("SQL compilation error: Cannot overload PROCEDURE '{0}' as it would cause ambiguous PROCEDURE overloading.")]
+    ProcedureOverloadAmbiguous(String),
+    /// `RETURN` from a procedure whose declared shape differs.
+    #[error("SQL compilation error: Declared return type '{declared}' is incompatible with actual return type '{actual}'")]
+    ProcedureReturnType { declared: String, actual: String },
+    /// A table-returning procedure whose returned rows do not match the declaration.
+    #[error("Stored procedure execution error: data type of returned table does not match expected returned table type")]
+    ProcedureTableReturnMismatch,
+    /// An `OUT` procedure parameter must be passed a variable.
+    #[error("Invalid usage of OUT parameter '{0}' in a function call; a variable is expected.")]
+    ProcedureOutParameter(String),
+    /// `INTO` is only valid inside a Snowflake Scripting block.
+    #[error("SQL compilation error: INTO clause is not allowed in this context")]
+    IntoNotAllowed,
     /// A sequence reference whose sequence is gone or was never there:
     /// `002003 (02000)` with the label the sequence surface uses.
     #[error("SQL compilation error: Sequence '{0}' does not exist or not authorized.")]
@@ -408,6 +429,11 @@ impl EmulatorError {
             return "22000";
         }
         match self {
+            Self::ProcedureNotFound(_) | Self::UnknownProcedure(_) => "02000",
+            Self::ProcedureOverloadAmbiguous(_) => "42723",
+            Self::ProcedureReturnType { .. } => "P0000",
+            Self::ProcedureTableReturnMismatch => "42804",
+            Self::ProcedureOutParameter(_) | Self::IntoNotAllowed => "42601",
             Self::AlterColumnObjectNotFound(_) => "02000",
             Self::AlterColumnNotFound(_) | Self::AlterColumnExists(_) => "42601",
             Self::AlterColumnRenameExists(_) => "42710",
@@ -480,6 +506,13 @@ impl EmulatorError {
             Self::AlterColumnExists(_) => "001430",
             Self::AlterColumnRenameExists(_) => "002002",
             Self::ObjectNotFound(_) | Self::TableNotFound(_) | Self::ViewNotFound(_) => "002003",
+            Self::ProcedureNotFound(_) => "002003",
+            Self::UnknownProcedure(_) => "002139",
+            Self::ProcedureOverloadAmbiguous(_) => "000949",
+            Self::ProcedureReturnType { .. } => "092225",
+            Self::ProcedureTableReturnMismatch => "092230",
+            Self::ProcedureOutParameter(_) => "090229",
+            Self::IntoNotAllowed => "001138",
             Self::SequenceNotFound(_) => "002003",
             Self::DatabaseNotFound(_) | Self::SchemaNotFound(_) => "002003",
             Self::ObjectMissing => "002043",

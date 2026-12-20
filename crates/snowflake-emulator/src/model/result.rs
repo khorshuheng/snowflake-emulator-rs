@@ -50,6 +50,12 @@ pub enum StatementKind {
     ShowFunctions,
     DescribeFunction,
     AlterFunction,
+    CreateProcedure,
+    DropProcedure,
+    ShowProcedures,
+    DescribeProcedure,
+    AlterProcedure,
+    Call,
     DropDatabase,
     DropSchema,
     DropStage,
@@ -90,6 +96,7 @@ impl StatementKind {
             Statement::CreateView(_) => Self::CreateView,
             // The function statements are scanned from the text, so they never
             // reach this matcher; `execute_function_command` names their kind.
+            Statement::Call(_) => Self::Call,
             Statement::List(_) => Self::ListStage,
             Statement::Remove(_) => Self::RemoveStage,
             Statement::CopyIntoSnowflake { .. } => Self::CopyInto,
@@ -117,7 +124,7 @@ impl StatementKind {
 
     pub fn type_id(self) -> i64 {
         match self {
-            Self::Select => TYPE_SELECT,
+            Self::Select | Self::Call => TYPE_SELECT,
             Self::Insert => TYPE_INSERT,
             Self::Update => TYPE_UPDATE,
             Self::Delete => TYPE_DELETE,
@@ -125,8 +132,9 @@ impl StatementKind {
             Self::Use => TYPE_USE,
             Self::Show => TYPE_SHOW,
             Self::ShowFunctions => TYPE_SHOW,
+            Self::ShowProcedures => TYPE_SHOW,
             Self::Describe => TYPE_DESCRIBE,
-            Self::DescribeFunction => TYPE_DESCRIBE,
+            Self::DescribeFunction | Self::DescribeProcedure => TYPE_DESCRIBE,
             Self::Tcl => TYPE_TCL,
             Self::CreateTable
             | Self::CreateTableAs
@@ -142,6 +150,9 @@ impl StatementKind {
             | Self::CreateFunction
             | Self::DropFunction
             | Self::AlterFunction
+            | Self::CreateProcedure
+            | Self::DropProcedure
+            | Self::AlterProcedure
             | Self::DropDatabase
             | Self::DropSchema
             | Self::DropStage

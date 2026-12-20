@@ -20,6 +20,7 @@ use crate::model::types::{ColumnIdentity, DeclaredColumn, SnowflakeType};
 mod file_format;
 mod function;
 mod information_schema;
+mod procedure;
 mod semantic_view;
 mod sequence;
 pub mod snapshots;
@@ -35,6 +36,10 @@ pub use function::{
     FunctionReturn, parse_type_text_public, parsed_signature_key, signature_key,
 };
 pub use information_schema::{InfoSchemaView, InformationSchemaTable};
+pub use procedure::{
+    PROCEDURE_DIR, PROCEDURE_SIDECAR, ProcedureArgument, ProcedureArgumentMode,
+    ProcedureDefinition, parsed_signature_key as parsed_procedure_signature_key,
+};
 pub use semantic_view::{
     LogicalTable, NamedDefinition, Relationship, SEMANTIC_VIEW_SIDECAR, SemanticViewDefinition,
 };
@@ -609,6 +614,8 @@ pub struct CatalogStore {
     /// `"<db>.<schema>"` -> name and argument types -> definition. A function is
     /// identified by its signature, so the inner key is not the name alone.
     functions: Arc<RwLock<HashMap<String, HashMap<String, FunctionDefinition>>>>,
+    /// Stored procedures, keyed the same way as functions.
+    procedures: Arc<RwLock<HashMap<String, HashMap<String, ProcedureDefinition>>>>,
     /// Fast path over the statistics sidecars, keyed by the file each entry was
     /// read from. Never used as an invalidation signal.
     stats_cache: Arc<RwLock<HashMap<PathBuf, CachedStats>>>,
@@ -660,6 +667,7 @@ impl CatalogStore {
             sequences: Arc::new(Mutex::new(HashMap::new())),
             views: Arc::new(RwLock::new(HashMap::new())),
             functions: Arc::new(RwLock::new(HashMap::new())),
+            procedures: Arc::new(RwLock::new(HashMap::new())),
             stats_cache: Arc::new(RwLock::new(HashMap::new())),
             semantic_views: Arc::new(RwLock::new(HashMap::new())),
             transient_databases: Arc::new(RwLock::new(HashSet::new())),
@@ -678,6 +686,7 @@ impl CatalogStore {
         store.load_sequences().await?;
         store.load_views().await?;
         store.load_functions().await?;
+        store.load_procedures().await?;
         store.load_semantic_views().await?;
         Ok(store)
     }
@@ -1226,6 +1235,7 @@ impl CatalogStore {
         self.views.write().await.remove(&key);
         self.semantic_views.write().await.remove(&key);
         self.functions.write().await.remove(&key);
+        self.procedures.write().await.remove(&key);
         self.forget_schema_file_formats(database, schema).await;
         self.forget_schema_sequences(database, schema);
     }
@@ -1244,8 +1254,291 @@ impl CatalogStore {
             .write()
             .await
             .retain(|key, _| !key.starts_with(&prefix));
+        self.procedures
+            .write()
+            .await
+            .retain(|key, _| !key.starts_with(&prefix));
         self.forget_database_file_formats(database).await;
         self.forget_database_sequences(database);
+    }
+
+    /// Directory holding a procedure's sidecar file.
+    pub fn procedure_dir(&self, database: &str, schema: &str, name: &str) -> PathBuf {
+        self.root()
+            .join(normalize(database))
+            .join(normalize(schema))
+            .join(PROCEDURE_DIR)
+            .join(normalize(name))
+    }
+
+    fn procedure_lock_key(database: &str, schema: &str, name: &str) -> String {
+        format!(
+            "p:{}.{}.{}",
+            normalize(database),
+            normalize(schema),
+            normalize(name)
+        )
+    }
+
+    /// Store one overload of a procedure. Returns whether it was newly created.
+    pub async fn define_procedure(
+        &self,
+        database: &str,
+        schema: &str,
+        definition: ProcedureDefinition,
+        replace: bool,
+    ) -> Result<bool, EmulatorError> {
+        let signature = definition.signature_key();
+        let lock = self.named_lock(Self::procedure_lock_key(database, schema, &definition.name));
+        let _guard = lock.write().await;
+        let mut overloads = self
+            .procedure_overloads(database, schema, &definition.name)
+            .await;
+        if !replace
+            && overloads
+                .iter()
+                .any(|existing| existing.signature_key() == signature)
+        {
+            return Ok(false);
+        }
+        overloads.retain(|existing| existing.signature_key() != signature);
+        overloads.push(definition.clone());
+        ProcedureDefinition::write_all(
+            &self.procedure_dir(database, schema, &definition.name),
+            &overloads,
+        )?;
+        self.procedures
+            .write()
+            .await
+            .entry(Self::view_key(database, schema))
+            .or_default()
+            .insert(signature, definition);
+        Ok(true)
+    }
+
+    pub async fn procedure_definition(
+        &self,
+        database: &str,
+        schema: &str,
+        signature: &str,
+    ) -> Option<ProcedureDefinition> {
+        self.procedures
+            .read()
+            .await
+            .get(&Self::view_key(database, schema))
+            .and_then(|procedures| procedures.get(signature))
+            .cloned()
+    }
+
+    pub async fn procedure_overloads(
+        &self,
+        database: &str,
+        schema: &str,
+        name: &str,
+    ) -> Vec<ProcedureDefinition> {
+        let mut overloads = self
+            .procedures
+            .read()
+            .await
+            .get(&Self::view_key(database, schema))
+            .map(|procedures| {
+                procedures
+                    .values()
+                    .filter(|definition| definition.name.eq_ignore_ascii_case(name))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        overloads.sort_by_key(ProcedureDefinition::call_signature);
+        overloads
+    }
+
+    pub async fn procedure_definitions(
+        &self,
+        database: &str,
+        schema: &str,
+    ) -> Vec<ProcedureDefinition> {
+        let mut definitions = self
+            .procedures
+            .read()
+            .await
+            .get(&Self::view_key(database, schema))
+            .map(|procedures| procedures.values().cloned().collect::<Vec<_>>())
+            .unwrap_or_default();
+        definitions.sort_by_key(ProcedureDefinition::call_signature);
+        definitions
+    }
+
+    pub async fn update_procedure(
+        &self,
+        database: &str,
+        schema: &str,
+        name: &str,
+        signature: &str,
+        change: impl FnOnce(&mut ProcedureDefinition),
+    ) -> Result<bool, EmulatorError> {
+        let lock = self.named_lock(Self::procedure_lock_key(database, schema, name));
+        let _guard = lock.write().await;
+        let mut overloads = self.procedure_overloads(database, schema, name).await;
+        let Some(definition) = overloads
+            .iter_mut()
+            .find(|definition| definition.signature_key() == signature)
+        else {
+            return Ok(false);
+        };
+        change(definition);
+        definition.touch();
+        let updated = definition.clone();
+        ProcedureDefinition::write_all(
+            &self.procedure_dir(database, schema, &updated.name),
+            &overloads,
+        )?;
+        self.procedures
+            .write()
+            .await
+            .entry(Self::view_key(database, schema))
+            .or_default()
+            .insert(signature.to_string(), updated);
+        Ok(true)
+    }
+
+    pub async fn rename_procedure(
+        &self,
+        database: &str,
+        schema: &str,
+        name: &str,
+        signature: &str,
+        new_name: &str,
+    ) -> Result<bool, EmulatorError> {
+        let source_key = Self::procedure_lock_key(database, schema, name);
+        let destination_key = Self::procedure_lock_key(database, schema, new_name);
+        let (first, second) = if source_key <= destination_key {
+            (source_key, destination_key)
+        } else {
+            (destination_key, source_key)
+        };
+        let first_lock = self.named_lock(first);
+        let second_lock = self.named_lock(second);
+        let _first_guard = first_lock.write().await;
+        let _second_guard = second_lock.write().await;
+        let mut overloads = self.procedure_overloads(database, schema, name).await;
+        let Some(position) = overloads
+            .iter()
+            .position(|definition| definition.signature_key() == signature)
+        else {
+            return Ok(false);
+        };
+        let mut moved = overloads.remove(position);
+        moved.name = new_name.to_string();
+        moved.touch();
+        let destination_signature = moved.signature_key();
+        let mut destination = self
+            .procedure_overloads(database, schema, new_name)
+            .await;
+        if destination
+            .iter()
+            .any(|existing| existing.signature_key() == destination_signature)
+        {
+            return Err(EmulatorError::ObjectExists(new_name.to_string()));
+        }
+        destination.push(moved.clone());
+        ProcedureDefinition::write_all(
+            &self.procedure_dir(database, schema, new_name),
+            &destination,
+        )?;
+        ProcedureDefinition::write_all(
+            &self.procedure_dir(database, schema, name),
+            &overloads,
+        )?;
+        if overloads.is_empty() {
+            let _ = std::fs::remove_dir_all(self.procedure_dir(database, schema, name));
+        }
+        let mut all = self.procedures.write().await;
+        let schema_procedures = all.entry(Self::view_key(database, schema)).or_default();
+        schema_procedures.remove(signature);
+        schema_procedures.insert(destination_signature, moved);
+        Ok(true)
+    }
+
+    pub async fn drop_procedure(
+        &self,
+        database: &str,
+        schema: &str,
+        name: &str,
+        signature: &str,
+    ) -> bool {
+        let lock = self.named_lock(Self::procedure_lock_key(database, schema, name));
+        let _guard = lock.write().await;
+        let (definition, remaining) = {
+            let mut all = self.procedures.write().await;
+            let Some(procedures) = all.get_mut(&Self::view_key(database, schema)) else {
+                return false;
+            };
+            let Some(definition) = procedures.remove(signature) else {
+                return false;
+            };
+            let remaining = procedures
+                .values()
+                .filter(|other| other.name.eq_ignore_ascii_case(&definition.name))
+                .cloned()
+                .collect::<Vec<_>>();
+            (definition, remaining)
+        };
+        let directory = self.procedure_dir(database, schema, &definition.name);
+        if remaining.is_empty() {
+            let _ = std::fs::remove_dir_all(&directory);
+        } else {
+            let _ = ProcedureDefinition::write_all(&directory, &remaining);
+        }
+        true
+    }
+
+    async fn load_procedures(&self) -> Result<(), EmulatorError> {
+        let root = self.root().to_path_buf();
+        if !root.is_dir() {
+            return Ok(());
+        }
+        for database_entry in std::fs::read_dir(&root)? {
+            let database_entry = database_entry?;
+            if !database_entry.file_type()?.is_dir() {
+                continue;
+            }
+            let database = database_entry.file_name().to_string_lossy().to_string();
+            if database.starts_with('.') {
+                continue;
+            }
+            for schema_entry in std::fs::read_dir(database_entry.path())? {
+                let schema_entry = schema_entry?;
+                if !schema_entry.file_type()?.is_dir() {
+                    continue;
+                }
+                let schema = schema_entry.file_name().to_string_lossy().to_string();
+                if schema.starts_with('.') || schema == normalize("information_schema") {
+                    continue;
+                }
+                let directory = schema_entry.path().join(PROCEDURE_DIR);
+                if !directory.is_dir() {
+                    continue;
+                }
+                for procedure_entry in std::fs::read_dir(&directory)? {
+                    let procedure_entry = procedure_entry?;
+                    if !procedure_entry.file_type()?.is_dir() {
+                        continue;
+                    }
+                    for definition in ProcedureDefinition::read_all(&procedure_entry.path()) {
+                        self.ensure_database(&database).await?;
+                        self.ensure_schema(&database, &schema).await?;
+                        self.procedures
+                            .write()
+                            .await
+                            .entry(Self::view_key(&database, &schema))
+                            .or_default()
+                            .insert(definition.signature_key(), definition);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     async fn load_functions(&self) -> Result<(), EmulatorError> {

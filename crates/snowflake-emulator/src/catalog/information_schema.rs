@@ -29,19 +29,21 @@ pub enum InfoSchemaView {
     Views,
     Databases,
     Functions,
+    Procedures,
     Stages,
     FileFormats,
     Sequences,
 }
 
 impl InfoSchemaView {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Tables,
         Self::Columns,
         Self::Schemata,
         Self::Views,
         Self::Databases,
         Self::Functions,
+        Self::Procedures,
         Self::Stages,
         Self::FileFormats,
         Self::Sequences,
@@ -55,6 +57,7 @@ impl InfoSchemaView {
             Self::Views => "VIEWS",
             Self::Databases => "DATABASES",
             Self::Functions => "FUNCTIONS",
+            Self::Procedures => "PROCEDURES",
             Self::Stages => "STAGES",
             Self::FileFormats => "FILE_FORMATS",
             Self::Sequences => "SEQUENCES",
@@ -220,6 +223,31 @@ impl InfoSchemaView {
                 text("IS_AGGREGATE"),
                 text("ARTIFACT_REPOSITORY"),
             ],
+            // The live `INFORMATION_SCHEMA.PROCEDURES` column list.
+            Self::Procedures => vec![
+                text("PROCEDURE_CATALOG"),
+                text("PROCEDURE_SCHEMA"),
+                text("PROCEDURE_NAME"),
+                text("PROCEDURE_OWNER"),
+                text("ARGUMENT_SIGNATURE"),
+                text("DATA_TYPE"),
+                number("CHARACTER_MAXIMUM_LENGTH"),
+                number("CHARACTER_OCTET_LENGTH"),
+                number("NUMERIC_PRECISION"),
+                number("NUMERIC_PRECISION_RADIX"),
+                number("NUMERIC_SCALE"),
+                text("PROCEDURE_LANGUAGE"),
+                text("PROCEDURE_DEFINITION"),
+                timestamp("CREATED"),
+                timestamp("LAST_ALTERED"),
+                text("COMMENT"),
+                text("EXTERNAL_ACCESS_INTEGRATIONS"),
+                text("SECRETS"),
+                text("RUNTIME_VERSION"),
+                text("PACKAGES"),
+                text("INSTALLED_PACKAGES"),
+                text("ARTIFACT_REPOSITORY"),
+            ],
             Self::Stages => vec![
                 text("STAGE_CATALOG"),
                 text("STAGE_SCHEMA"),
@@ -361,6 +389,7 @@ impl InformationSchemaTable {
             InfoSchemaView::Views => Ok(self.view_rows(snapshot)),
             InfoSchemaView::Databases => Ok(self.database_rows(snapshot)),
             InfoSchemaView::Functions => self.function_rows(snapshot).await,
+            InfoSchemaView::Procedures => self.procedure_rows(snapshot).await,
             InfoSchemaView::Stages => self.stage_rows(snapshot).await,
             InfoSchemaView::FileFormats => self.file_format_rows(snapshot).await,
             InfoSchemaView::Sequences => Ok(self.sequence_rows(snapshot)),
@@ -669,6 +698,39 @@ impl InformationSchemaTable {
                 }
                 for definition in definitions {
                     rows.push(function_row(&database.name, &schema.name, &definition));
+                }
+            }
+        }
+        Ok(rows)
+    }
+
+    /// One row per stored procedure of every schema in the database, with the
+    /// session's temporary procedures merged in (they shadow a permanent
+    /// signature).
+    async fn procedure_rows(
+        &self,
+        snapshot: &CatalogSnapshot,
+    ) -> Result<Vec<Vec<Value>>, EmulatorError> {
+        let Some(catalog) = self.catalog.upgrade() else {
+            return Ok(Vec::new());
+        };
+        let mut rows = Vec::new();
+        for database in &snapshot.databases {
+            if !self.database_matches(&database.name) {
+                continue;
+            }
+            for schema in &database.schemas {
+                if schema.name == "information_schema" {
+                    continue;
+                }
+                // A live account does not list session-scoped temporary
+                // procedures in `INFORMATION_SCHEMA.PROCEDURES` (unlike
+                // temporary functions); only the catalog's procedures appear.
+                for definition in catalog
+                    .procedure_definitions(&database.name, &schema.name)
+                    .await
+                {
+                    rows.push(procedure_row(&database.name, &schema.name, &definition));
                 }
             }
         }
@@ -1162,6 +1224,92 @@ fn function_row(
         yes_no(false),
         Value::Null,
     ]
+}
+
+/// One `INFORMATION_SCHEMA.PROCEDURES` row, in the view's column order.
+fn procedure_row(
+    database: &str,
+    schema: &str,
+    definition: &crate::catalog::ProcedureDefinition,
+) -> Vec<Value> {
+    let (length, precision, scale) = procedure_return_type_details(definition);
+    vec![
+        Value::String(database.to_uppercase()),
+        Value::String(schema.to_uppercase()),
+        Value::String(definition.name.clone()),
+        Value::String("EMULATOR_USER".to_string()),
+        Value::String(definition.signature_display()),
+        Value::String(definition.info_data_type()),
+        length.map(|value| Value::Number(value.into())).unwrap_or(Value::Null),
+        length.map(|value| Value::Number(value.into())).unwrap_or(Value::Null),
+        precision
+            .map(|value| Value::Number(value.into()))
+            .unwrap_or(Value::Null),
+        precision
+            .map(|_| Value::Number(10.into()))
+            .unwrap_or(Value::Null),
+        scale.map(|value| Value::Number(value.into())).unwrap_or(Value::Null),
+        Value::String("SQL".to_string()),
+        Value::String(definition.body.clone()),
+        definition
+            .created_on
+            .map(|value| Value::Number(value.into()))
+            .unwrap_or(Value::Null),
+        definition
+            .last_altered
+            .or(definition.created_on)
+            .map(|value| Value::Number(value.into()))
+            .unwrap_or(Value::Null),
+        definition
+            .comment
+            .clone()
+            .map(Value::String)
+            .unwrap_or(Value::Null),
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Null,
+    ]
+}
+
+fn procedure_return_type_details(
+    definition: &crate::catalog::ProcedureDefinition,
+) -> (Option<i64>, Option<i64>, Option<i64>) {
+    use crate::catalog::FunctionReturn;
+    let FunctionReturn::Scalar { data_type } = &definition.returns else {
+        return (None, None, None);
+    };
+    let expanded = if data_type == "VARCHAR(16777216)" {
+        "VARCHAR(134217728)".to_string()
+    } else {
+        data_type.clone()
+    };
+    let Some(parsed) = crate::catalog::parse_type_text_public(&expanded) else {
+        return (None, None, None);
+    };
+    match parsed {
+        SnowflakeType::Text { length } => (
+            length
+                .map(|value| value as i64)
+                .or(Some(crate::model::types::MAX_VARCHAR_LENGTH as i64)),
+            None,
+            None,
+        ),
+        SnowflakeType::Binary { length } => (
+            length
+                .map(|value| value as i64)
+                .or(Some(crate::model::types::DEFAULT_BINARY_LENGTH as i64)),
+            None,
+            None,
+        ),
+        SnowflakeType::Number { precision, scale } => {
+            (None, Some(precision as i64), Some(scale as i64))
+        }
+        SnowflakeType::Integer => (None, Some(38), Some(0)),
+        _ => (None, None, None),
+    }
 }
 
 /// `CHARACTER_MAXIMUM_LENGTH` / `NUMERIC_*` of a scalar return type.

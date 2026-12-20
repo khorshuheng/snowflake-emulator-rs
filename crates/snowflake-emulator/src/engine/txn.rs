@@ -861,6 +861,9 @@ impl Engine {
             Statement::Query(_) => {
                 Box::pin(self.execute_query(session, statement, kind, request)).await
             }
+            Statement::Call(function) => {
+                Box::pin(self.execute_procedure_call(session, function)).await
+            }
             Statement::Merge(merge) => {
                 // A user-defined call in the source or the clauses is inlined
                 // before MERGE builds its plan, the same way the query path does.
