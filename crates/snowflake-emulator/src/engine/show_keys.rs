@@ -125,7 +125,10 @@ pub(crate) fn parse_show_keys(sql: &str) -> Result<Option<ParsedShowKeys>, Emula
     let mut flag = None;
     for name in ["EXTENDED", "FULL", "EXTERNAL"] {
         if scanner.take_keyword(name) {
+            // Only the first flag is read, so the refusal names the flag as
+            // written rather than a later one.
             flag = Some(name);
+            break;
         }
     }
     let kind = [
@@ -673,7 +676,10 @@ impl Engine {
             referred_keys = primary.columns.clone();
         }
         let mut constraint_name = None;
-        if !referred_keys.is_empty() {
+        // A key is named only when the reference covers the foreign key's
+        // columns one for one; a mismatched count leaves the reference
+        // unnamed rather than half-resolved.
+        if !referred_keys.is_empty() && referred_keys.len() == constraint.columns.len() {
             for (index, candidate) in constraints.iter().enumerate() {
                 if matches!(
                     candidate.kind,

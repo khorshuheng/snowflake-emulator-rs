@@ -1202,6 +1202,263 @@ async fn information_schema_constraint_views_agree_with_show_keys() {
     );
 }
 
+/// One `KEY_COLUMN_USAGE` projection for a constraint, ordered by position.
+async fn key_positions(harness: &mut Harness, constraint: &str) -> Vec<Vec<String>> {
+    rows(
+        &harness
+            .exec(&format!(
+                "SELECT column_name, ordinal_position, position_in_unique_constraint \
+                 FROM information_schema.key_column_usage \
+                 WHERE constraint_name = '{constraint}' ORDER BY ordinal_position"
+            ))
+            .await,
+    )
+}
+
+/// `POSITION_IN_UNIQUE_CONSTRAINT` is the referenced column's position in the
+/// key the reference matched, and NULL when the reference matches no primary
+/// or unique key exactly and in declaration order — the same condition under
+/// which `pk_name` and `UNIQUE_CONSTRAINT_NAME` are NULL.
+#[tokio::test]
+async fn key_column_usage_positions_come_from_the_referenced_key() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec(
+            "CREATE TABLE ku_parent (x INT, y INT, z INT, \
+             CONSTRAINT ku_parent_pk PRIMARY KEY (x, y))",
+        )
+        .await;
+    harness
+        .exec(
+            "CREATE TABLE ku_aligned (a INT, b INT, \
+             CONSTRAINT ku_aligned_fk FOREIGN KEY (a, b) REFERENCES ku_parent (x, y))",
+        )
+        .await;
+    harness
+        .exec(
+            "CREATE TABLE ku_default (a INT, b INT, \
+             CONSTRAINT ku_default_fk FOREIGN KEY (a, b) REFERENCES ku_parent)",
+        )
+        .await;
+    harness
+        .exec(
+            "CREATE TABLE ku_reordered (a INT, b INT, \
+             CONSTRAINT ku_reordered_fk FOREIGN KEY (b, a) REFERENCES ku_parent (y, x))",
+        )
+        .await;
+    harness
+        .exec(
+            "CREATE TABLE ku_nonkey (a INT, \
+             CONSTRAINT ku_nonkey_fk FOREIGN KEY (a) REFERENCES ku_parent (z))",
+        )
+        .await;
+
+    // Aligned and defaulted references resolve to the parent key's positions.
+    assert_eq!(
+        key_positions(&mut harness, "KU_ALIGNED_FK").await,
+        vec![vec!["A", "1", "1"], vec!["B", "2", "2"]]
+    );
+    assert_eq!(
+        key_positions(&mut harness, "KU_DEFAULT_FK").await,
+        vec![vec!["A", "1", "1"], vec!["B", "2", "2"]]
+    );
+    // A reordered list and a column no key covers match no key: NULL, not a
+    // fabricated position.
+    assert_eq!(
+        key_positions(&mut harness, "KU_REORDERED_FK").await,
+        vec![vec!["B", "1", ""], vec!["A", "2", ""]]
+    );
+    assert_eq!(
+        key_positions(&mut harness, "KU_NONKEY_FK").await,
+        vec![vec!["A", "1", ""]]
+    );
+
+    // The named reference agrees across the surfaces.
+    assert_eq!(
+        rows(
+            &harness
+                .exec(
+                    "SELECT constraint_name, unique_constraint_name \
+                     FROM information_schema.referential_constraints \
+                     WHERE constraint_name IN ('KU_ALIGNED_FK', 'KU_DEFAULT_FK', \
+                     'KU_NONKEY_FK', 'KU_REORDERED_FK') ORDER BY constraint_name",
+                )
+                .await
+        ),
+        vec![
+            vec!["KU_ALIGNED_FK", "KU_PARENT_PK"],
+            vec!["KU_DEFAULT_FK", "KU_PARENT_PK"],
+            vec!["KU_NONKEY_FK", ""],
+            vec!["KU_REORDERED_FK", ""],
+        ]
+    );
+    let shown = rows(
+        &harness
+            .exec("SHOW IMPORTED KEYS IN TABLE ku_reordered")
+            .await,
+    );
+    assert_eq!(shown[0][13], "", "pk_name: {shown:?}");
+}
+
+/// A temporary parent resolves in `REFERENTIAL_CONSTRAINTS` the way
+/// `SHOW IMPORTED KEYS` already resolved it, and shadows a permanent
+/// namesake in both surfaces.
+#[tokio::test]
+async fn referential_constraints_resolve_temporary_parents() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE TEMP TABLE tp (id INT, CONSTRAINT tp_pk PRIMARY KEY (id))")
+        .await;
+    harness
+        .exec(
+            "CREATE TEMP TABLE tc (pid INT, \
+             CONSTRAINT tc_fk FOREIGN KEY (pid) REFERENCES tp (id))",
+        )
+        .await;
+    assert_eq!(
+        rows(
+            &harness
+                .exec(
+                    "SELECT unique_constraint_name FROM information_schema.referential_constraints \
+                     WHERE constraint_name = 'TC_FK'",
+                )
+                .await
+        ),
+        vec![vec!["TP_PK"]]
+    );
+    let shown = rows(&harness.exec("SHOW IMPORTED KEYS IN TABLE tc").await);
+    assert_eq!(shown[0][13], "TP_PK", "{shown:?}");
+
+    // A temporary parent shadows a permanent namesake in both surfaces.
+    harness
+        .exec("CREATE TABLE sp (id INT, CONSTRAINT sp_permanent_pk PRIMARY KEY (id))")
+        .await;
+    harness
+        .exec("CREATE TEMP TABLE sp (id INT, CONSTRAINT sp_temporary_pk PRIMARY KEY (id))")
+        .await;
+    harness
+        .exec(
+            "CREATE TABLE sc (pid INT, \
+             CONSTRAINT sc_fk FOREIGN KEY (pid) REFERENCES sp (id))",
+        )
+        .await;
+    assert_eq!(
+        rows(
+            &harness
+                .exec(
+                    "SELECT unique_constraint_name FROM information_schema.referential_constraints \
+                     WHERE constraint_name = 'SC_FK'",
+                )
+                .await
+        ),
+        vec![vec!["SP_TEMPORARY_PK"]]
+    );
+    let shown = rows(&harness.exec("SHOW IMPORTED KEYS IN TABLE sc").await);
+    assert_eq!(shown[0][13], "SP_TEMPORARY_PK", "{shown:?}");
+}
+
+/// A foreign key whose column count differs from its reference list is
+/// refused in every DDL shape, as a live account answers; an empty reference
+/// list stays legal because it takes the parent's primary key.
+#[tokio::test]
+async fn foreign_key_column_count_must_match_the_reference_list() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec(
+            "CREATE TABLE ar_parent (x INT, y INT, \
+             CONSTRAINT ar_parent_pk PRIMARY KEY (x, y))",
+        )
+        .await;
+    for sql in [
+        "CREATE TABLE ar_wide (a INT, b INT, c INT, \
+         CONSTRAINT ar_wide_fk FOREIGN KEY (a, b, c) REFERENCES ar_parent (x, y))",
+        "CREATE TABLE ar_narrow (a INT, b INT, \
+         CONSTRAINT ar_narrow_fk FOREIGN KEY (a, b) REFERENCES ar_parent (x))",
+        "CREATE TABLE ar_inline (a INT REFERENCES ar_parent (x, y))",
+        "ALTER TABLE ar_parent ADD CONSTRAINT ar_alter_fk \
+         FOREIGN KEY (x) REFERENCES ar_parent (x, y)",
+    ] {
+        let message = error_of(&mut harness, sql).await;
+        assert!(
+            message.contains("does not match number of reference columns"),
+            "{sql}: {message}"
+        );
+    }
+    harness
+        .exec(
+            "CREATE TABLE ar_ok (a INT, b INT, \
+             CONSTRAINT ar_ok_fk FOREIGN KEY (a, b) REFERENCES ar_parent)",
+        )
+        .await;
+    let shown = rows(&harness.exec("SHOW IMPORTED KEYS IN TABLE ar_ok").await);
+    assert_eq!(shown.len(), 2, "{shown:?}");
+    assert_eq!(shown[0][13], "AR_PARENT_PK", "{shown:?}");
+}
+
+/// A temporary table keeps its created spelling in the constraint views and
+/// `INFORMATION_SCHEMA.TABLES`, agreeing with `SHOW … KEYS`.
+#[tokio::test]
+async fn temporary_tables_keep_their_created_spelling_in_metadata() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE TEMP TABLE \"MyT\" (a INT, CONSTRAINT \"MyUk\" UNIQUE (a))")
+        .await;
+    let shown = rows(&harness.exec("SHOW UNIQUE KEYS IN TABLE \"MyT\"").await);
+    assert_eq!(shown[0][3], "MyT", "{shown:?}");
+    assert_eq!(
+        rows(
+            &harness
+                .exec(
+                    "SELECT table_name FROM information_schema.table_constraints \
+                     WHERE constraint_name = 'MyUk'",
+                )
+                .await
+        ),
+        vec![vec!["MyT"]]
+    );
+    assert_eq!(
+        rows(
+            &harness
+                .exec("SELECT table_name FROM information_schema.tables WHERE table_name = 'MyT'")
+                .await
+        ),
+        vec![vec!["MyT"]]
+    );
+}
+
+/// An unsupported flag is refused under the name it was written with; only
+/// the first flag is read, so a second one never supplies the name.
+#[tokio::test]
+async fn show_keys_refuses_unsupported_flags_by_name() {
+    let mut harness = Harness::new().await;
+    for (sql, expected) in [
+        (
+            "SHOW FULL PRIMARY KEYS",
+            "SHOW FULL PRIMARY KEYS is not supported",
+        ),
+        (
+            "SHOW EXTENDED UNIQUE KEYS",
+            "SHOW EXTENDED UNIQUE KEYS is not supported",
+        ),
+        (
+            "SHOW EXTERNAL FOREIGN KEYS",
+            "SHOW EXTERNAL FOREIGN KEYS is not supported",
+        ),
+        (
+            "SHOW FULL IMPORTED KEYS",
+            "SHOW FULL IMPORTED KEYS is not supported",
+        ),
+    ] {
+        let message = error_of(&mut harness, sql).await;
+        assert!(message.contains(expected), "{sql}: {message}");
+    }
+    let message = error_of(&mut harness, "SHOW FULL EXTENDED PRIMARY KEYS").await;
+    assert!(
+        !message.contains("SHOW EXTENDED PRIMARY KEYS is not supported"),
+        "{message}"
+    );
+}
+
 #[tokio::test]
 async fn alter_table_rename_and_swap_move_the_objects() {
     let mut harness = Harness::new().await;

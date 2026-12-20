@@ -997,6 +997,7 @@ pub(crate) fn apply_column_option(
         ColumnOption::Unique(_) => column.unique = true,
         ColumnOption::Check(constraint) => column.check_sql = Some(constraint.expr.to_string()),
         ColumnOption::ForeignKey(constraint) => {
+            check_foreign_key_arity(1, constraint)?;
             column.references = Some(foreign_key_target(constraint));
         }
         ColumnOption::Identity(kind) => {
@@ -1149,6 +1150,25 @@ pub(crate) fn foreign_key_target(
     target
 }
 
+/// Snowflake refuses a foreign key whose column count differs from its
+/// reference column list. An empty reference list stays legal: it takes the
+/// referenced table's primary key, whose width is known only when the target
+/// resolves, so the mismatch surfaces there as an unnamed reference rather
+/// than a DDL error.
+pub(crate) fn check_foreign_key_arity(
+    foreign_key_columns: usize,
+    foreign: &datafusion::sql::sqlparser::ast::ForeignKeyConstraint,
+) -> Result<(), EmulatorError> {
+    if !foreign.referred_columns.is_empty() && foreign.referred_columns.len() != foreign_key_columns
+    {
+        return Err(EmulatorError::Sql(format!(
+            "SQL compilation error: Number of columns in foreign key ({foreign_key_columns}) does not match number of reference columns ({}).",
+            foreign.referred_columns.len()
+        )));
+    }
+    Ok(())
+}
+
 /// The `ON UPDATE`, `ON DELETE` and `MATCH` properties of a foreign key; each
 /// `None` is the documented default (`NO ACTION`, `NO ACTION`, `FULL`).
 pub(crate) fn foreign_key_rules(
@@ -1215,6 +1235,7 @@ pub(crate) fn column_constraint_definitions(
                 ));
             }
             ColumnOption::ForeignKey(foreign) => {
+                check_foreign_key_arity(1, foreign)?;
                 let (update_rule, delete_rule, match_option) = foreign_key_rules(foreign);
                 constraints.push(ConstraintDefinition {
                     name: name(&foreign.name),
@@ -1340,6 +1361,7 @@ fn constraint_definition(
             ConstraintDefinition::check(name(&check.name), check.expr.to_string(), covered)
         }
         TableConstraint::ForeignKey(foreign) => {
+            check_foreign_key_arity(foreign.columns.len(), foreign)?;
             let (update_rule, delete_rule, match_option) = foreign_key_rules(foreign);
             ConstraintDefinition {
                 name: name(&foreign.name),

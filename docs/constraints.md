@@ -18,7 +18,10 @@ The sidecar records for each constraint its kind (`PRIMARY KEY`, `UNIQUE`,
 `FOREIGN KEY`, `CHECK`), its columns in declaration order, its explicit name
 (generated names are `SYS_CONSTRAINT_<TABLE>_<KIND>_<N>`), and for a check its
 expression. A foreign key also records its rendered target (`TABLE(COL, ...)`),
-its `MATCH` option and its `ON UPDATE`/`ON DELETE` rules. Constraint comments are
+its `MATCH` option and its `ON UPDATE`/`ON DELETE` rules. A foreign key whose
+column count differs from its reference column list is refused at DDL, as a
+live account answers; an empty reference list stays legal and takes the
+parent's primary key. Constraint comments are
 not recorded, so every `COMMENT` is `NULL` in the views and blank in `SHOW`.
 
 ## `SHOW … KEYS`
@@ -44,7 +47,11 @@ listings do.
 - The referenced side is resolved from the parent table's own sidecar: its
   `database`/`schema`/`table` are reported under their created spelling, its
   `pk_column_name` and `pk_name` come from the matching primary or unique key,
-  and a reference without a column list takes the parent's primary key. A
+  and a reference without a column list takes the parent's primary key. A key
+  matches only when the reference's column list equals it exactly and in
+  declaration order and covers the foreign key's columns one for one, so a
+  reordered list or a column no key covers leaves `pk_name` NULL. A temporary
+  parent resolves and shadows a permanent namesake, as the session sees it. A
   reference whose target no longer exists keeps the names written in the
   statement and reports `pk_name` as NULL rather than failing the listing.
 - `update_rule` and `delete_rule` report the declared rules, defaulting to
@@ -70,12 +77,15 @@ listings do.
 - `IS_DEFERRABLE` and `INITIALLY_DEFERRED` are `NO`; `ENFORCED` is `NO` for the
   key constraints this view lists (standard tables do not enforce them); `RELY`
   is `NORELY`.
-- `KEY_COLUMN_USAGE.ORDINAL_POSITION` is the key sequence, and
-  `POSITION_IN_UNIQUE_CONSTRAINT` is the matching position for a foreign key and
-  NULL for a primary or unique key.
+- `KEY_COLUMN_USAGE.ORDINAL_POSITION` is the key sequence.
+  `POSITION_IN_UNIQUE_CONSTRAINT` is the referenced column's 1-based position
+  within the primary or unique key the reference matched, and NULL for a
+  primary or unique key and for a foreign key whose reference matches no key
+  under the rule above.
 - `REFERENTIAL_CONSTRAINTS` reports the parent's constraint name in
-  `UNIQUE_CONSTRAINT_NAME` when the referenced table and matching primary/unique
-  key exist. `MATCH_OPTION`, `UPDATE_RULE` and `DELETE_RULE` report the recorded
+  `UNIQUE_CONSTRAINT_NAME` under the same matching rule, resolving a temporary
+  parent and its shadowing of a permanent namesake as `SHOW … KEYS` does.
+  `MATCH_OPTION`, `UPDATE_RULE` and `DELETE_RULE` report the recorded
   property with the documented defaults `FULL` and `NO ACTION`.
 - `CONSTRAINT_COLUMN_USAGE` includes every constraint kind, checks included;
   `KEY_COLUMN_USAGE` covers key constraints only.
@@ -91,6 +101,7 @@ listings do.
 | `RELY` | always `NORELY` | `RELY` is a declared constraint property; the emulator does not record it |
 | `ENFORCED` on keys | `NO` | hybrid tables enforce keys and report `YES`; the emulator has no hybrid tables |
 | unqualified foreign key target | resolved against the referencing table's schema | resolved against the session's current schema when the DDL ran, which the sidecar does not record |
+| foreign key target staged by an open transaction | `INFORMATION_SCHEMA` resolves the catalog and the session's temporary tables | `SHOW … KEYS` also sees the tables the open transaction has staged |
 | `SHOW UNIQUE KEYS`, `SHOW IMPORTED KEYS`, `SHOW FOREIGN KEYS` column lists | the table above | those pages are not published in Snowflake's markdown documentation index; the column lists match the `SHOW PRIMARY KEYS` eight-column shape and the metadata columns clients read from imported-key results |
 | `KEY_COLUMN_USAGE`, `CONSTRAINT_COLUMN_USAGE` | the SQL-standard shapes above | not listed in Snowflake's current `sql-reference/info-schema` index; provided for clients that read them |
 | `SHOW EXPORTED KEYS` | refused as an unknown statement | lists the foreign keys pointing at a table |
