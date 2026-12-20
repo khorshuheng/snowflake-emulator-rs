@@ -5,6 +5,10 @@
 //! the statement head is read from the text before parsing, as functions are.
 //! The body is kept as text and parsed/executed when called.
 
+// ALTER PROCEDURE and COMMENT ON PROCEDURE parsing is retained for a future
+// task but not wired into the dispatch; the subset rejects both statements.
+#![allow(dead_code)]
+
 use datafusion::sql::sqlparser::ast::ObjectName;
 
 use super::function_parse::{

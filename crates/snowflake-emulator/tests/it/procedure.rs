@@ -17,7 +17,7 @@ async fn creates_describes_calls_and_drops_a_procedure() {
     let created = harness
         .exec("CREATE PROCEDURE p_ret() RETURNS VARCHAR LANGUAGE SQL AS 'SELECT ''hi'''")
         .await;
-    assert_eq!(rows(&created), vec![vec!["Function P_RET successfully created."]]);
+    assert_eq!(rows(&created), vec![vec!["Procedure P_RET successfully created."]]);
 
     let described = harness.exec("DESCRIBE PROCEDURE p_ret()").await;
     assert_eq!(column_names(&described), vec!["property", "value"]);
@@ -303,4 +303,48 @@ async fn overload_resolution_by_argument_count() {
         .await;
     assert_eq!(rows(&harness.exec("CALL p_ov(1)").await), vec![vec!["1"]]);
     assert_eq!(rows(&harness.exec("CALL p_ov(1, 2)").await), vec![vec!["2"]]);
+}
+
+#[tokio::test]
+async fn rejects_transaction_control_in_body() {
+    let mut harness = Harness::new().await;
+    for body in ["ROLLBACK", "COMMIT", "BEGIN"] {
+        let err = error(
+            &mut harness,
+            &format!("CREATE PROCEDURE p_txn() RETURNS VARCHAR AS '{body}'"),
+        )
+        .await;
+        assert!(
+            err.contains("transaction") || err.contains("not supported"),
+            "expected transaction rejection for '{body}', got: {err}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn rejects_ddl_in_body() {
+    let mut harness = Harness::new().await;
+    let err = error(
+        &mut harness,
+        "CREATE PROCEDURE p_ddl() RETURNS VARCHAR AS 'CREATE TABLE t (a NUMBER)'",
+    )
+    .await;
+    assert!(
+        err.contains("DDL") || err.contains("not supported"),
+        "expected DDL rejection, got: {err}"
+    );
+}
+
+#[tokio::test]
+async fn rejects_scripting_block_with_leading_comment() {
+    let mut harness = Harness::new().await;
+    let err = error(
+        &mut harness,
+        "CREATE PROCEDURE p_comment() RETURNS NUMBER AS '-- smuggled\nBEGIN RETURN 1; END'",
+    )
+    .await;
+    assert!(
+        err.contains("Scripting") || err.contains("BEGIN"),
+        "expected scripting rejection with comment bypass, got: {err}"
+    );
 }

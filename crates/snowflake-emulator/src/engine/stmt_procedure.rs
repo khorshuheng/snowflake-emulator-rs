@@ -88,7 +88,7 @@ impl Engine {
         }
         // P0: reject bodies that are themselves a CALL statement. This
         // prevents direct and mutual recursion through the procedure path.
-        reject_call_body(&parsed.body)?;
+        validate_body_statement(&parsed.body)?;
         let (database, schema, _) = resolve_table_name(&parsed.name, session)?;
         self.require_namespace(&database, &schema).await?;
         let definition = procedure_parse::definition_from_parsed(&parsed);
@@ -115,7 +115,7 @@ impl Engine {
         Ok(QueryResult::status(
             Uuid::new_v4().to_string(),
             StatementKind::CreateProcedure,
-            &format!("Function {} successfully created.", definition.name),
+            &format!("Procedure {} successfully created.", definition.name),
         ))
     }
 
@@ -434,7 +434,7 @@ impl Engine {
         }
 
         // Reject unused (extra) call arguments.
-        if let Some(extra_index) = used_call_args.iter().position(|used| !used) {
+        if used_call_args.iter().any(|used| !used) {
             return Err(EmulatorError::Sql(format!(
                 "too many arguments for procedure {}: expected {}, got {}",
                 display_name,
@@ -496,7 +496,7 @@ impl Engine {
 
 /// Reject a procedure body that is a Snowflake Scripting block.
 fn reject_scripting_block(body: &str) -> Result<(), EmulatorError> {
-    let trimmed = body.trim_start();
+    let trimmed = stage::strip_leading_comments(body).trim_start();
     let upper = trimmed.to_uppercase();
     if upper.starts_with("BEGIN") || upper.starts_with("DECLARE") {
         return Err(EmulatorError::Unsupported(
@@ -508,22 +508,51 @@ fn reject_scripting_block(body: &str) -> Result<(), EmulatorError> {
     Ok(())
 }
 
-/// Reject a procedure body that parses as a CALL statement. This prevents
-/// direct and mutual recursion through the procedure path.
-fn reject_call_body(body: &str) -> Result<(), EmulatorError> {
-    let Ok(mut statements) = Parser::parse_sql(&SnowflakeDialect {}, body) else {
+/// Validate that a procedure body is a safe single statement. Rejects:
+/// - CALL statements (prevents direct and mutual recursion)
+/// - Transaction control (BEGIN/COMMIT/ROLLBACK — would affect the caller's
+///   transaction)
+/// - DDL (CREATE/DROP/ALTER — would modify the catalog mid-CALL)
+/// - Session control (USE/SET — would change the caller's session state)
+fn validate_body_statement(body: &str) -> Result<(), EmulatorError> {
+    let Ok(statements) = Parser::parse_sql(&SnowflakeDialect {}, body) else {
         // Unparseable bodies are rejected later at CALL time with a clearer
         // error; don't duplicate that check here.
         return Ok(());
     };
-    if statements.len() == 1 && matches!(statements[0], Statement::Call(_)) {
-        return Err(EmulatorError::Unsupported(
+    if statements.len() != 1 {
+        return Ok(());
+    }
+    match &statements[0] {
+        Statement::Call(_) => Err(EmulatorError::Unsupported(
             "procedure body cannot be a CALL statement; nested procedure calls are not \
              supported by this emulator"
                 .to_string(),
-        ));
+        )),
+        Statement::StartTransaction { .. }
+        | Statement::Commit { .. }
+        | Statement::Rollback { .. } => Err(EmulatorError::Unsupported(
+            "procedure body cannot contain transaction control statements; \
+             they would affect the caller's transaction"
+                .to_string(),
+        )),
+        Statement::CreateDatabase { .. }
+        | Statement::CreateSchema { .. }
+        | Statement::CreateTable(_) 
+        | Statement::CreateView(_) 
+        | Statement::CreateStage { .. }
+        | Statement::CreateFunction(_) 
+        | Statement::Drop { .. }
+        | Statement::AlterTable(_) 
+        | Statement::AlterIndex { .. }
+        | Statement::Truncate(_) => Err(EmulatorError::Unsupported(
+            "procedure body cannot contain DDL statements".to_string(),
+        )),
+        Statement::Use(_) | Statement::Set(_) => Err(EmulatorError::Unsupported(
+            "procedure body cannot contain session control statements".to_string(),
+        )),
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 /// Select the best overload from candidates by name and argument compatibility.
