@@ -1,18 +1,25 @@
-//! `SHOW PRIMARY KEYS` (`sql-reference/sql/show-primary-keys`).
+//! `SHOW PRIMARY|UNIQUE|FOREIGN|IMPORTED KEYS` (`sql-reference/sql/show-primary-keys`;
+//! the other three are the key metadata commands clients such as SQLAlchemy
+//! reflect through).
 //!
 //! `sqlparser` has no AST node for the statement, so the clause is read from
 //! the statement text: the `IN` scope carries a table name, which a
 //! `ShowVariable` placeholder cannot represent.
 //!
-//! The output is one row per key column in the documented eight-column shape.
-//! A primary key is metadata on a table, as on standard Snowflake tables;
-//! `key_sequence` is the column's one-based position in the key's declaration
-//! order and `constraint_name` is the declared name, or the generated
-//! `SYS_CONSTRAINT_…` name used by `ALTER TABLE … DROP CONSTRAINT`.
+//! Every surface reads the constraints from the one schema sidecar
+//! (`TableProperties::constraints` / `DerivedConstraints`):
+//! `SHOW PRIMARY KEYS` and `SHOW UNIQUE KEYS` emit one row per key column in
+//! the documented eight-column shape; `SHOW FOREIGN KEYS` and `SHOW IMPORTED
+//! KEYS` emit the seventeen-column reference shape, with the referenced key's
+//! name resolved from the referenced table's own sidecar.
+
+use std::any::Any;
 
 use datafusion::sql::sqlparser::ast::ObjectName;
 
-use crate::catalog::{ConstraintKind, SnowflakeTable, TableProperties};
+use crate::catalog::{
+    ConstraintDefinition, ConstraintKind, SnowflakeTable, TableProperties, column_display_name,
+};
 use crate::engine::ast_helpers;
 use crate::engine::function_parse::Scanner;
 use crate::engine::show_scope::{self, Scope};
@@ -24,8 +31,9 @@ use crate::model::types::snowflake_name;
 use super::session::Session;
 use super::{Engine, nullable_string_result, show_timestamp};
 
-/// The documented output columns, in Snowflake's order.
-const SHOW_PRIMARY_KEYS_COLUMNS: [&str; 8] = [
+/// The documented output columns of `SHOW PRIMARY KEYS` and `SHOW UNIQUE KEYS`,
+/// in Snowflake's order.
+const SHOW_KEY_COLUMNS: [&str; 8] = [
     "created_on",
     "database_name",
     "schema_name",
@@ -36,9 +44,54 @@ const SHOW_PRIMARY_KEYS_COLUMNS: [&str; 8] = [
     "constraint_name",
 ];
 
-/// The `IN` scope of `SHOW PRIMARY KEYS`.
+/// The documented output columns of `SHOW IMPORTED KEYS` / `SHOW FOREIGN KEYS`.
+const SHOW_FOREIGN_KEY_COLUMNS: [&str; 17] = [
+    "created_on",
+    "pk_database_name",
+    "pk_schema_name",
+    "pk_table_name",
+    "pk_column_name",
+    "fk_database_name",
+    "fk_schema_name",
+    "fk_table_name",
+    "fk_column_name",
+    "key_sequence",
+    "update_rule",
+    "delete_rule",
+    "fk_name",
+    "pk_name",
+    "deferrability",
+    "rely",
+    "comment",
+];
+
+/// Which `SHOW … KEYS` statement this is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ShowKeysKind {
+    Primary,
+    Unique,
+    Foreign,
+    Imported,
+}
+
+impl ShowKeysKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Primary => "PRIMARY KEYS",
+            Self::Unique => "UNIQUE KEYS",
+            Self::Foreign => "FOREIGN KEYS",
+            Self::Imported => "IMPORTED KEYS",
+        }
+    }
+
+    fn is_foreign(self) -> bool {
+        matches!(self, Self::Foreign | Self::Imported)
+    }
+}
+
+/// The `IN` scope of a `SHOW … KEYS` statement.
 #[derive(Debug, Clone)]
-pub(crate) enum ShowPrimaryKeyScope {
+pub(crate) enum ShowKeysScope {
     /// No `IN`: the current database when there is one, else the account.
     Default,
     Account,
@@ -50,43 +103,59 @@ pub(crate) enum ShowPrimaryKeyScope {
     Table(ObjectName),
 }
 
-/// `SHOW [TERSE] PRIMARY KEYS [ IN … ]` as parsed from the statement text.
+/// `SHOW [TERSE] <kind> [ IN … ]` as parsed from the statement text.
 #[derive(Debug, Clone)]
-pub(crate) struct ParsedShowPrimaryKeys {
-    pub(crate) scope: ShowPrimaryKeyScope,
+pub(crate) struct ParsedShowKeys {
+    pub(crate) kind: ShowKeysKind,
+    pub(crate) scope: ShowKeysScope,
 }
 
-/// Parse `SHOW [TERSE] PRIMARY KEYS [ IN … ]`.
+/// Parse one of the four `SHOW … KEYS` forms.
 ///
-/// `None` means the text is not this statement, so the ordinary parser handles
-/// it. Once the `PRIMARY KEYS` head matched, an undocumented clause is an error
-/// rather than a silent fallback to the full scope.
-pub(crate) fn parse_show_primary_keys(
-    sql: &str,
-) -> Result<Option<ParsedShowPrimaryKeys>, EmulatorError> {
+/// `None` means the text is not one of them, so the ordinary parser handles
+/// it. Once a key head matched, an undocumented clause is an error rather than
+/// a silent fallback to the full scope.
+pub(crate) fn parse_show_keys(sql: &str) -> Result<Option<ParsedShowKeys>, EmulatorError> {
     let text = strip_comments(sql);
     let mut scanner = Scanner::new(text.trim());
     if !scanner.take_keyword("SHOW") {
         return Ok(None);
     }
     let _ = scanner.take_keyword("TERSE");
-    for flag in ["EXTENDED", "FULL", "EXTERNAL"] {
-        if scanner.take_keyword(flag) {
-            if scanner.take_keywords(&["PRIMARY", "KEYS"]) {
-                return Err(EmulatorError::Unsupported(format!(
-                    "SHOW {flag} PRIMARY KEYS is not supported"
-                )));
-            }
-            return Ok(None);
+    let mut flag = None;
+    for name in ["EXTENDED", "FULL", "EXTERNAL"] {
+        if scanner.take_keyword(name) {
+            flag = Some(name);
         }
     }
-    if !scanner.at_keywords(&["PRIMARY", "KEYS"]) {
+    let kind = [
+        (ShowKeysKind::Primary, ["PRIMARY", "KEYS"]),
+        (ShowKeysKind::Unique, ["UNIQUE", "KEYS"]),
+        (ShowKeysKind::Foreign, ["FOREIGN", "KEYS"]),
+        (ShowKeysKind::Imported, ["IMPORTED", "KEYS"]),
+    ]
+    .into_iter()
+    .find(|(_, words)| scanner.at_keywords(words))
+    .map(|(kind, _)| kind);
+    let Some(kind) = kind else {
         return Ok(None);
+    };
+    if let Some(flag) = flag {
+        return Err(EmulatorError::Unsupported(format!(
+            "SHOW {flag} {} is not supported",
+            kind.label()
+        )));
     }
-    scanner.expect_keywords(&["PRIMARY", "KEYS"])?;
-    let mut scope = ShowPrimaryKeyScope::Default;
+    let words = match kind {
+        ShowKeysKind::Primary => ["PRIMARY", "KEYS"],
+        ShowKeysKind::Unique => ["UNIQUE", "KEYS"],
+        ShowKeysKind::Foreign => ["FOREIGN", "KEYS"],
+        ShowKeysKind::Imported => ["IMPORTED", "KEYS"],
+    };
+    scanner.expect_keywords(&words)?;
+    let mut scope = ShowKeysScope::Default;
     if scanner.take_keyword("IN") {
-        scope = parse_scope(&mut scanner)?;
+        scope = parse_scope(&mut scanner, kind)?;
     }
     let trailing = scanner
         .rest()
@@ -96,44 +165,46 @@ pub(crate) fn parse_show_primary_keys(
         .to_string();
     if !trailing.is_empty() {
         return Err(EmulatorError::Unsupported(format!(
-            "SHOW PRIMARY KEYS clause '{trailing}' is not documented"
+            "SHOW {} clause '{trailing}' is not documented",
+            kind.label()
         )));
     }
-    Ok(Some(ParsedShowPrimaryKeys { scope }))
+    Ok(Some(ParsedShowKeys { kind, scope }))
 }
 
-fn parse_scope(scanner: &mut Scanner<'_>) -> Result<ShowPrimaryKeyScope, EmulatorError> {
+fn parse_scope(
+    scanner: &mut Scanner<'_>,
+    kind: ShowKeysKind,
+) -> Result<ShowKeysScope, EmulatorError> {
     if scanner.take_keyword("ACCOUNT") {
-        return Ok(ShowPrimaryKeyScope::Account);
+        return Ok(ShowKeysScope::Account);
     }
     if scanner.take_keyword("DATABASE") {
-        return Ok(ShowPrimaryKeyScope::Database(take_optional_object_name(
-            scanner,
-        )?));
+        return Ok(ShowKeysScope::Database(take_optional_object_name(scanner)?));
     }
     if scanner.take_keyword("SCHEMA") {
-        return Ok(ShowPrimaryKeyScope::Schema(take_optional_object_name(
-            scanner,
-        )?));
+        return Ok(ShowKeysScope::Schema(take_optional_object_name(scanner)?));
     }
     if scanner.take_keyword("APPLICATION") {
-        return Err(EmulatorError::Unsupported(
-            "SHOW PRIMARY KEYS IN APPLICATION is not documented".to_string(),
-        ));
+        return Err(EmulatorError::Unsupported(format!(
+            "SHOW {} IN APPLICATION is not documented",
+            kind.label()
+        )));
     }
     if scanner.take_keyword("VIEW") {
-        return Err(EmulatorError::Unsupported(
-            "SHOW PRIMARY KEYS IN VIEW is not documented".to_string(),
-        ));
+        return Err(EmulatorError::Unsupported(format!(
+            "SHOW {} IN VIEW is not documented",
+            kind.label()
+        )));
     }
     if scanner.take_keyword("TABLE") {
         return match take_optional_object_name(scanner)? {
-            Some(name) => Ok(ShowPrimaryKeyScope::Table(name)),
-            None => Ok(ShowPrimaryKeyScope::Schema(None)),
+            Some(name) => Ok(ShowKeysScope::Table(name)),
+            None => Ok(ShowKeysScope::Schema(None)),
         };
     }
     // A bare name after `IN` is a table name, as the page's examples show.
-    Ok(ShowPrimaryKeyScope::Table(scanner.take_object_name()?))
+    Ok(ShowKeysScope::Table(scanner.take_object_name()?))
 }
 
 /// The optional object name after `DATABASE`/`SCHEMA`/`TABLE`, preserving
@@ -148,8 +219,17 @@ fn take_optional_object_name(
     Ok(Some(scanner.take_object_name()?))
 }
 
-/// One row of the result, kept structured until the ordering is decided.
-struct ShowPrimaryKeyRow {
+/// One table in scope, with its resolved provider.
+struct ScopedKeyTable {
+    database: String,
+    schema: String,
+    table_key: String,
+    provider: std::sync::Arc<dyn datafusion::datasource::TableProvider>,
+}
+
+/// One row of `SHOW PRIMARY KEYS` / `SHOW UNIQUE KEYS`, kept structured until
+/// the ordering is decided.
+struct ShowKeyColumnRow {
     created_on: Option<String>,
     database_name: String,
     schema_name: String,
@@ -160,30 +240,92 @@ struct ShowPrimaryKeyRow {
     constraint_name: String,
 }
 
+/// The resolved referenced side of a foreign key.
+struct ForeignKeyTargetInfo {
+    database_name: Option<String>,
+    schema_name: Option<String>,
+    table_name: Option<String>,
+    column_names: Vec<Option<String>>,
+    constraint_name: Option<String>,
+}
+
+/// One row of `SHOW IMPORTED KEYS` / `SHOW FOREIGN KEYS`.
+struct ShowForeignKeyRow {
+    created_on: Option<String>,
+    pk_database_name: Option<String>,
+    pk_schema_name: Option<String>,
+    pk_table_name: Option<String>,
+    pk_column_name: Option<String>,
+    fk_database_name: String,
+    fk_schema_name: String,
+    fk_table_name: String,
+    fk_column_name: String,
+    key_sequence: usize,
+    update_rule: String,
+    delete_rule: String,
+    fk_name: String,
+    pk_name: Option<String>,
+    deferrability: String,
+    rely: String,
+    comment: String,
+}
+
 impl Engine {
-    /// `SHOW [TERSE] PRIMARY KEYS [ IN … ]`
-    /// (`sql-reference/sql/show-primary-keys`).
-    ///
-    /// `TERSE` is accepted with no effect, as the page documents. The output
-    /// has one row per key column; a table with no primary key contributes no
-    /// rows, and a key's `comment` is empty because the emulator records no
-    /// constraint comments.
-    pub(crate) async fn show_primary_keys(
+    /// `SHOW [TERSE] PRIMARY|UNIQUE|FOREIGN|IMPORTED KEYS [ IN … ]`.
+    pub(crate) async fn show_keys(
         &self,
         session: &Session,
-        parsed: &ParsedShowPrimaryKeys,
+        parsed: &ParsedShowKeys,
     ) -> Result<QueryResult, EmulatorError> {
-        let mut rows: Vec<ShowPrimaryKeyRow> = Vec::new();
-        let scope = match &parsed.scope {
-            ShowPrimaryKeyScope::Default => Some(Scope {
+        let tables = self.scoped_key_tables(session, &parsed.scope).await?;
+        if parsed.kind.is_foreign() {
+            self.show_foreign_keys(session, &tables).await
+        } else {
+            let kind = match parsed.kind {
+                ShowKeysKind::Primary => ConstraintKind::PrimaryKey,
+                ShowKeysKind::Unique => ConstraintKind::Unique,
+                _ => unreachable!("foreign kinds are dispatched above"),
+            };
+            self.show_key_columns(session, &tables, kind).await
+        }
+    }
+
+    /// The tables a `SHOW … KEYS` scope covers. A table scope must resolve to a
+    /// table (not a view); a namespace scope silently skips views, as an
+    /// unqualified listing has no key rows for them.
+    async fn scoped_key_tables(
+        &self,
+        session: &Session,
+        scope: &ShowKeysScope,
+    ) -> Result<Vec<ScopedKeyTable>, EmulatorError> {
+        if let ShowKeysScope::Table(name) = scope {
+            let (database, schema, table) = super::resolve_table_name(name, session)?;
+            let provider = session.table_provider(&database, &schema, &table).await?;
+            if (provider.as_ref() as &dyn Any)
+                .downcast_ref::<SnowflakeTable>()
+                .is_none()
+            {
+                return Err(EmulatorError::ObjectNotFound(format!(
+                    "{database}.{schema}.{table}"
+                )));
+            }
+            return Ok(vec![ScopedKeyTable {
+                database,
+                schema,
+                table_key: table,
+                provider,
+            }]);
+        }
+        let scope = match scope {
+            ShowKeysScope::Default => Some(Scope {
                 databases: Some(vec![session.database.clone()]),
                 schema: None,
             }),
-            ShowPrimaryKeyScope::Account => Some(Scope {
+            ShowKeysScope::Account => Some(Scope {
                 databases: None,
                 schema: None,
             }),
-            ShowPrimaryKeyScope::Database(name) => {
+            ShowKeysScope::Database(name) => {
                 let database = match name {
                     Some(name) => single_part(name)?,
                     None => session.database.clone(),
@@ -194,7 +336,7 @@ impl Engine {
                     schema: None,
                 })
             }
-            ShowPrimaryKeyScope::Schema(name) => {
+            ShowKeysScope::Schema(name) => {
                 let (database, schema) = match name {
                     Some(name) => super::resolve_schema_name(name, session)?,
                     None => (session.database.clone(), session.schema.clone()),
@@ -206,71 +348,101 @@ impl Engine {
                     schema: Some(schema),
                 })
             }
-            ShowPrimaryKeyScope::Table(name) => {
-                let (database, schema, table) = super::resolve_table_name(name, session)?;
-                let provider = session.table_provider(&database, &schema, &table).await?;
-                let Some(snowflake_table) =
-                    (provider.as_ref() as &dyn std::any::Any).downcast_ref::<SnowflakeTable>()
-                else {
-                    return Err(EmulatorError::ObjectNotFound(format!(
-                        "{database}.{schema}.{table}"
-                    )));
-                };
-                self.collect_primary_key_rows(
-                    session,
-                    &database,
-                    &schema,
-                    &table,
-                    snowflake_table,
-                    &mut rows,
-                )
-                .await;
-                None
-            }
+            ShowKeysScope::Table(_) => unreachable!("table scopes return above"),
         };
-        if let Some(scope) = scope {
-            for database in self.scoped_databases(&scope).await {
-                for schema in self.scoped_schemas(&scope, &database).await {
-                    let mut names = self.catalog.table_names(&database, &schema).await;
-                    // A temporary table belongs to its session's namespace and
-                    // shadows a permanent one of the same key.
-                    let in_session = database.eq_ignore_ascii_case(&session.database)
-                        && schema.eq_ignore_ascii_case(&session.schema);
-                    if in_session {
-                        for name in session.temp().table_names(&database, &schema) {
-                            if !names
-                                .iter()
-                                .any(|existing| existing.eq_ignore_ascii_case(&name))
-                            {
-                                names.push(name);
-                            }
+        let Some(scope) = scope else {
+            return Ok(Vec::new());
+        };
+        let mut entries = Vec::new();
+        for database in self.scoped_databases(&scope).await {
+            for schema in self.scoped_schemas(&scope, &database).await {
+                let mut names = self.catalog.table_names(&database, &schema).await;
+                // A temporary table belongs to its session's namespace and
+                // shadows a permanent one of the same key.
+                let in_session = database.eq_ignore_ascii_case(&session.database)
+                    && schema.eq_ignore_ascii_case(&session.schema);
+                if in_session {
+                    for name in session.temp().table_names(&database, &schema) {
+                        if !names
+                            .iter()
+                            .any(|existing| existing.eq_ignore_ascii_case(&name))
+                        {
+                            names.push(name);
                         }
                     }
-                    names.sort();
-                    for table in names {
-                        let Ok(provider) = session.table_provider(&database, &schema, &table).await
-                        else {
-                            continue;
-                        };
-                        let Some(snowflake_table) = (provider.as_ref() as &dyn std::any::Any)
-                            .downcast_ref::<SnowflakeTable>()
-                        else {
-                            continue;
-                        };
-                        self.collect_primary_key_rows(
-                            session,
-                            &database,
-                            &schema,
-                            &table,
-                            snowflake_table,
-                            &mut rows,
-                        )
-                        .await;
+                }
+                names.sort();
+                for table_key in names {
+                    let Ok(provider) = session.table_provider(&database, &schema, &table_key).await
+                    else {
+                        continue;
+                    };
+                    if (provider.as_ref() as &dyn Any)
+                        .downcast_ref::<SnowflakeTable>()
+                        .is_none()
+                    {
+                        continue;
                     }
+                    entries.push(ScopedKeyTable {
+                        database: database.clone(),
+                        schema: schema.clone(),
+                        table_key,
+                        provider,
+                    });
                 }
             }
         }
+        Ok(entries)
+    }
 
+    async fn show_key_columns(
+        &self,
+        session: &Session,
+        tables: &[ScopedKeyTable],
+        kind: ConstraintKind,
+    ) -> Result<QueryResult, EmulatorError> {
+        let mut rows: Vec<ShowKeyColumnRow> = Vec::new();
+        for entry in tables {
+            let Some(table) =
+                (entry.provider.as_ref() as &dyn Any).downcast_ref::<SnowflakeTable>()
+            else {
+                continue;
+            };
+            let properties = table.properties();
+            let columns = table.columns();
+            let constraints = properties.effective_constraints(columns);
+            let database_name = self.catalog.database_display(&entry.database).await;
+            let schema_name = self
+                .catalog
+                .schema_display(&entry.database, &entry.schema)
+                .await;
+            let table_name = properties.display(&entry.table_key);
+            let created_on = self
+                .catalog
+                .stats_by_path(table.path())
+                .await
+                .and_then(|stats| stats.created_micros)
+                .and_then(chrono::DateTime::from_timestamp_micros)
+                .map(|time| show_timestamp(time, &session.timezone));
+            for (index, constraint) in constraints.iter().enumerate() {
+                if constraint.kind != kind {
+                    continue;
+                }
+                let constraint_name = constraint.resolved_name(&entry.table_key, index);
+                for (position, key) in constraint.columns.iter().enumerate() {
+                    rows.push(ShowKeyColumnRow {
+                        created_on: created_on.clone(),
+                        database_name: database_name.clone(),
+                        schema_name: schema_name.clone(),
+                        table_name: table_name.clone(),
+                        column_name: column_display_name(columns, key),
+                        key_sequence: position + 1,
+                        comment: String::new(),
+                        constraint_name: constraint_name.clone(),
+                    });
+                }
+            }
+        }
         rows.sort_by(|left, right| {
             (
                 &left.database_name,
@@ -306,62 +478,224 @@ impl Engine {
             .collect();
         Ok(nullable_string_result(
             StatementKind::Show,
-            &SHOW_PRIMARY_KEYS_COLUMNS,
+            &SHOW_KEY_COLUMNS,
             rows,
         ))
     }
 
-    async fn collect_primary_key_rows(
+    async fn show_foreign_keys(
         &self,
         session: &Session,
-        database: &str,
-        schema: &str,
-        table_key: &str,
-        table: &SnowflakeTable,
-        rows: &mut Vec<ShowPrimaryKeyRow>,
-    ) {
-        let properties = table.properties();
-        let columns = table.columns();
-        let derived;
-        let constraints = if properties.constraints.is_empty() {
-            derived = TableProperties::derived_constraints(columns);
-            derived.as_slice()
-        } else {
-            properties.constraints.as_slice()
-        };
-        let database_name = self.catalog.database_display(database).await;
-        let schema_name = self.catalog.schema_display(database, schema).await;
-        let table_name = properties.display(table_key);
-        let created_on = self
-            .catalog
-            .stats_by_path(table.path())
-            .await
-            .and_then(|stats| stats.created_micros)
-            .and_then(chrono::DateTime::from_timestamp_micros)
-            .map(|time| show_timestamp(time, &session.timezone));
-        for (index, constraint) in constraints.iter().enumerate() {
-            if constraint.kind != ConstraintKind::PrimaryKey {
+        tables: &[ScopedKeyTable],
+    ) -> Result<QueryResult, EmulatorError> {
+        let mut rows: Vec<ShowForeignKeyRow> = Vec::new();
+        for entry in tables {
+            let Some(table) =
+                (entry.provider.as_ref() as &dyn Any).downcast_ref::<SnowflakeTable>()
+            else {
                 continue;
-            }
-            let constraint_name = constraint.resolved_name(table_key, index);
-            for (position, key) in constraint.columns.iter().enumerate() {
-                let column_name = columns
-                    .iter()
-                    .find(|column| &column.name == key)
-                    .map(|column| column.display_name())
-                    .unwrap_or_else(|| snowflake_name(key));
-                rows.push(ShowPrimaryKeyRow {
-                    created_on: created_on.clone(),
-                    database_name: database_name.clone(),
-                    schema_name: schema_name.clone(),
-                    table_name: table_name.clone(),
-                    column_name,
-                    key_sequence: position + 1,
-                    comment: String::new(),
-                    constraint_name: constraint_name.clone(),
-                });
+            };
+            let properties = table.properties();
+            let columns = table.columns();
+            let constraints = properties.effective_constraints(columns);
+            let fk_database_name = self.catalog.database_display(&entry.database).await;
+            let fk_schema_name = self
+                .catalog
+                .schema_display(&entry.database, &entry.schema)
+                .await;
+            let fk_table_name = properties.display(&entry.table_key);
+            let created_on = self
+                .catalog
+                .stats_by_path(table.path())
+                .await
+                .and_then(|stats| stats.created_micros)
+                .and_then(chrono::DateTime::from_timestamp_micros)
+                .map(|time| show_timestamp(time, &session.timezone));
+            for (index, constraint) in constraints.iter().enumerate() {
+                if constraint.kind != ConstraintKind::ForeignKey {
+                    continue;
+                }
+                let fk_name = constraint.resolved_name(&entry.table_key, index);
+                let target = self
+                    .foreign_key_target_info(session, &entry.database, &entry.schema, constraint)
+                    .await;
+                for (position, key) in constraint.columns.iter().enumerate() {
+                    rows.push(ShowForeignKeyRow {
+                        created_on: created_on.clone(),
+                        pk_database_name: target.as_ref().and_then(|t| t.database_name.clone()),
+                        pk_schema_name: target.as_ref().and_then(|t| t.schema_name.clone()),
+                        pk_table_name: target.as_ref().and_then(|t| t.table_name.clone()),
+                        pk_column_name: target
+                            .as_ref()
+                            .and_then(|t| t.column_names.get(position).cloned().flatten()),
+                        fk_database_name: fk_database_name.clone(),
+                        fk_schema_name: fk_schema_name.clone(),
+                        fk_table_name: fk_table_name.clone(),
+                        fk_column_name: column_display_name(columns, key),
+                        key_sequence: position + 1,
+                        update_rule: constraint
+                            .update_rule
+                            .clone()
+                            .unwrap_or_else(|| "NO ACTION".to_string()),
+                        delete_rule: constraint
+                            .delete_rule
+                            .clone()
+                            .unwrap_or_else(|| "NO ACTION".to_string()),
+                        fk_name: fk_name.clone(),
+                        pk_name: target.as_ref().and_then(|t| t.constraint_name.clone()),
+                        deferrability: "NOT DEFERRABLE".to_string(),
+                        rely: if constraint.rely { "RELY" } else { "NORELY" }.to_string(),
+                        comment: String::new(),
+                    });
+                }
             }
         }
+        rows.sort_by(|left, right| {
+            (
+                &left.fk_database_name,
+                &left.fk_schema_name,
+                &left.fk_table_name,
+                &left.fk_name,
+                left.key_sequence,
+            )
+                .cmp(&(
+                    &right.fk_database_name,
+                    &right.fk_schema_name,
+                    &right.fk_table_name,
+                    &right.fk_name,
+                    right.key_sequence,
+                ))
+        });
+        rows.truncate(show_scope::ROW_LIMIT);
+
+        let rows: Vec<Vec<Option<String>>> = rows
+            .into_iter()
+            .map(|row| {
+                vec![
+                    row.created_on,
+                    row.pk_database_name,
+                    row.pk_schema_name,
+                    row.pk_table_name,
+                    row.pk_column_name,
+                    Some(row.fk_database_name),
+                    Some(row.fk_schema_name),
+                    Some(row.fk_table_name),
+                    Some(row.fk_column_name),
+                    Some(row.key_sequence.to_string()),
+                    Some(row.update_rule),
+                    Some(row.delete_rule),
+                    Some(row.fk_name),
+                    row.pk_name,
+                    Some(row.deferrability),
+                    Some(row.rely),
+                    Some(row.comment),
+                ]
+            })
+            .collect();
+        Ok(nullable_string_result(
+            StatementKind::Show,
+            &SHOW_FOREIGN_KEY_COLUMNS,
+            rows,
+        ))
+    }
+
+    /// Resolve the referenced table and key of one foreign key, for the
+    /// `SHOW IMPORTED/FOREIGN KEYS` projection.
+    ///
+    /// An unqualified reference is resolved against the referencing table's own
+    /// database and schema — the sidecar records the table's namespace, not the
+    /// session that issued the `CREATE`, so this is the one context a reader
+    /// can reconstruct. A target that no longer exists keeps the written names
+    /// and reports no constraint name rather than failing the listing.
+    async fn foreign_key_target_info(
+        &self,
+        session: &Session,
+        referencing_database: &str,
+        referencing_schema: &str,
+        constraint: &ConstraintDefinition,
+    ) -> Option<ForeignKeyTargetInfo> {
+        let reference = constraint.foreign_key_reference()?;
+        let keys = reference.table_keys();
+        let display = reference.table_display();
+        let (database, schema, table_key) = match keys.as_slice() {
+            [table] => (
+                referencing_database.to_string(),
+                referencing_schema.to_string(),
+                table.clone(),
+            ),
+            [schema, table] => (
+                referencing_database.to_string(),
+                schema.clone(),
+                table.clone(),
+            ),
+            [database, schema, table] => (database.clone(), schema.clone(), table.clone()),
+            _ => return None,
+        };
+        let written_table_display = display
+            .last()
+            .cloned()
+            .unwrap_or_else(|| snowflake_name(&table_key));
+        let database_name = self.catalog.database_display(&database).await;
+        let schema_name = self.catalog.schema_display(&database, &schema).await;
+        let resolved_key =
+            self.catalog
+                .resolve_storage_key(&database, &schema, &written_table_display);
+        let provider = session
+            .table_provider(&database, &schema, &resolved_key)
+            .await
+            .ok();
+        let Some(table) = provider
+            .as_ref()
+            .and_then(|provider| (provider.as_ref() as &dyn Any).downcast_ref::<SnowflakeTable>())
+        else {
+            let columns = reference
+                .columns
+                .iter()
+                .map(|ident| Some(crate::model::ident::display_ident(ident)))
+                .collect();
+            return Some(ForeignKeyTargetInfo {
+                database_name: Some(database_name),
+                schema_name: Some(schema_name),
+                table_name: Some(written_table_display),
+                column_names: columns,
+                constraint_name: None,
+            });
+        };
+        let columns = table.columns();
+        let properties: &TableProperties = table.properties();
+        let constraints = properties.effective_constraints(columns);
+        let mut referred_keys = reference.column_keys();
+        if referred_keys.is_empty()
+            && let Some(primary) = constraints
+                .iter()
+                .find(|constraint| constraint.kind == ConstraintKind::PrimaryKey)
+        {
+            referred_keys = primary.columns.clone();
+        }
+        let mut constraint_name = None;
+        if !referred_keys.is_empty() {
+            for (index, candidate) in constraints.iter().enumerate() {
+                if matches!(
+                    candidate.kind,
+                    ConstraintKind::PrimaryKey | ConstraintKind::Unique
+                ) && candidate.columns == referred_keys
+                {
+                    constraint_name = Some(candidate.resolved_name(&resolved_key, index));
+                    break;
+                }
+            }
+        }
+        let column_names = referred_keys
+            .iter()
+            .map(|key| Some(column_display_name(columns, key)))
+            .collect();
+        Some(ForeignKeyTargetInfo {
+            database_name: Some(database_name),
+            schema_name: Some(schema_name),
+            table_name: Some(properties.display(&resolved_key)),
+            column_names,
+            constraint_name,
+        })
     }
 }
 

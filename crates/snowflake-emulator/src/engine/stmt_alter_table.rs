@@ -997,20 +997,7 @@ pub(crate) fn apply_column_option(
         ColumnOption::Unique(_) => column.unique = true,
         ColumnOption::Check(constraint) => column.check_sql = Some(constraint.expr.to_string()),
         ColumnOption::ForeignKey(constraint) => {
-            let mut references = constraint.foreign_table.to_string();
-            if !constraint.referred_columns.is_empty() {
-                references.push('(');
-                references.push_str(
-                    &constraint
-                        .referred_columns
-                        .iter()
-                        .map(|column| column.to_string())
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                );
-                references.push(')');
-            }
-            column.references = Some(references);
+            column.references = Some(foreign_key_target(constraint));
         }
         ColumnOption::Identity(kind) => {
             // An identity column is not implicitly `NOT NULL`: `show-columns`’
@@ -1128,8 +1115,21 @@ pub(crate) fn expr_column_keys(expr: &SqlExpr) -> Vec<String> {
     keys
 }
 
+/// The identifier as the statement wrote it: a quoted one keeps its quotes
+/// (and doubled internal quotes), an unquoted one keeps its spelling.
+fn written_ident(ident: &Ident) -> String {
+    match ident.quote_style {
+        Some(quote) => format!(
+            "{quote}{}{quote}",
+            ident.value.replace(quote, &format!("{quote}{quote}"))
+        ),
+        None => ident.value.clone(),
+    }
+}
+
 /// `FOREIGN KEY` target rendered the way `DESCRIBE` and `SHOW IMPORTED KEYS`
-/// show it: `TABLE(COL, ...)`.
+/// show it: `TABLE(COL, ...)`, each column keeping the quoting the statement
+/// wrote so the same parser can recover the referenced column's spelling.
 pub(crate) fn foreign_key_target(
     foreign: &datafusion::sql::sqlparser::ast::ForeignKeyConstraint,
 ) -> String {
@@ -1140,13 +1140,32 @@ pub(crate) fn foreign_key_target(
             &foreign
                 .referred_columns
                 .iter()
-                .map(|column| column.value.clone())
+                .map(written_ident)
                 .collect::<Vec<_>>()
                 .join(", "),
         );
         target.push(')');
     }
     target
+}
+
+/// The `ON UPDATE`, `ON DELETE` and `MATCH` properties of a foreign key; each
+/// `None` is the documented default (`NO ACTION`, `NO ACTION`, `FULL`).
+pub(crate) fn foreign_key_rules(
+    foreign: &datafusion::sql::sqlparser::ast::ForeignKeyConstraint,
+) -> (Option<String>, Option<String>, Option<String>) {
+    use datafusion::sql::sqlparser::ast::ConstraintReferenceMatchKind;
+    let match_option = foreign.match_kind.map(|kind| {
+        match kind {
+            ConstraintReferenceMatchKind::Full => "FULL",
+            ConstraintReferenceMatchKind::Partial => "PARTIAL",
+            ConstraintReferenceMatchKind::Simple => "SIMPLE",
+        }
+        .to_string()
+    });
+    let update_rule = foreign.on_update.map(|action| action.to_string());
+    let delete_rule = foreign.on_delete.map(|action| action.to_string());
+    (update_rule, delete_rule, match_option)
 }
 
 /// The inline constraints declared on one column definition.
@@ -1166,6 +1185,9 @@ pub(crate) fn column_constraint_definitions(
                 expression: None,
                 enforced_sql: None,
                 references: None,
+                update_rule: None,
+                delete_rule: None,
+                match_option: None,
                 rely: false,
             }),
             ColumnOption::Unique(unique) => constraints.push(ConstraintDefinition {
@@ -1175,6 +1197,9 @@ pub(crate) fn column_constraint_definitions(
                 expression: None,
                 enforced_sql: None,
                 references: None,
+                update_rule: None,
+                delete_rule: None,
+                match_option: None,
                 rely: false,
             }),
             ColumnOption::Check(check) => {
@@ -1189,15 +1214,21 @@ pub(crate) fn column_constraint_definitions(
                     covered,
                 ));
             }
-            ColumnOption::ForeignKey(foreign) => constraints.push(ConstraintDefinition {
-                name: name(&foreign.name),
-                kind: ConstraintKind::ForeignKey,
-                columns: vec![key.clone()],
-                expression: None,
-                enforced_sql: None,
-                references: Some(foreign_key_target(foreign)),
-                rely: false,
-            }),
+            ColumnOption::ForeignKey(foreign) => {
+                let (update_rule, delete_rule, match_option) = foreign_key_rules(foreign);
+                constraints.push(ConstraintDefinition {
+                    name: name(&foreign.name),
+                    kind: ConstraintKind::ForeignKey,
+                    columns: vec![key.clone()],
+                    expression: None,
+                    enforced_sql: None,
+                    references: Some(foreign_key_target(foreign)),
+                    update_rule,
+                    delete_rule,
+                    match_option,
+                    rely: false,
+                });
+            }
             _ => {}
         }
     }
@@ -1282,6 +1313,9 @@ fn constraint_definition(
             expression: None,
             enforced_sql: None,
             references: None,
+            update_rule: None,
+            delete_rule: None,
+            match_option: None,
             rely: false,
         },
         TableConstraint::Unique(unique) => ConstraintDefinition {
@@ -1295,6 +1329,9 @@ fn constraint_definition(
             expression: None,
             enforced_sql: None,
             references: None,
+            update_rule: None,
+            delete_rule: None,
+            match_option: None,
             rely: false,
         },
         TableConstraint::Check(check) => {
@@ -1302,19 +1339,25 @@ fn constraint_definition(
             covered.retain(|key| columns.iter().any(|column| &column.name == key));
             ConstraintDefinition::check(name(&check.name), check.expr.to_string(), covered)
         }
-        TableConstraint::ForeignKey(foreign) => ConstraintDefinition {
-            name: name(&foreign.name),
-            kind: ConstraintKind::ForeignKey,
-            columns: foreign
-                .columns
-                .iter()
-                .map(|column| column.value.to_lowercase())
-                .collect(),
-            expression: None,
-            enforced_sql: None,
-            references: Some(foreign_key_target(foreign)),
-            rely: false,
-        },
+        TableConstraint::ForeignKey(foreign) => {
+            let (update_rule, delete_rule, match_option) = foreign_key_rules(foreign);
+            ConstraintDefinition {
+                name: name(&foreign.name),
+                kind: ConstraintKind::ForeignKey,
+                columns: foreign
+                    .columns
+                    .iter()
+                    .map(|column| column.value.to_lowercase())
+                    .collect(),
+                expression: None,
+                enforced_sql: None,
+                references: Some(foreign_key_target(foreign)),
+                update_rule,
+                delete_rule,
+                match_option,
+                rely: false,
+            }
+        }
         _ => return Ok(None),
     };
     Ok(Some(definition))
