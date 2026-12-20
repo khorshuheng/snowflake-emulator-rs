@@ -92,6 +92,11 @@ impl Engine {
         let (database, schema, _) = resolve_table_name(&parsed.name, session)?;
         self.require_namespace(&database, &schema).await?;
         let definition = procedure_parse::definition_from_parsed(&parsed);
+        // P2: validate the declared return type against the body, reusing the
+        // UDF validator. The ProcedureDefinition is converted to a
+        // FunctionDefinition for the call; fields the validator does not read
+        // (execute_as, volatility) are dropped in the conversion.
+        validate_procedure_return_type(session, &definition, &database, &schema).await?;
         let replaced = parsed.or_replace || parsed.or_alter;
         let created = if parsed.temporary {
             session
@@ -306,6 +311,18 @@ impl Engine {
             vec!["signature".to_string(), definition.signature_display()],
             vec!["returns".to_string(), definition.returns_display()],
             vec!["language".to_string(), "SQL".to_string()],
+            vec![
+                "null handling".to_string(),
+                if definition.strict {
+                    "RETURNS NULL ON NULL INPUT".to_string()
+                } else {
+                    "CALLED ON NULL INPUT".to_string()
+                },
+            ],
+            vec![
+                "volatility".to_string(),
+                definition.volatility.clone().unwrap_or_else(|| "VOLATILE".to_string()),
+            ],
             vec!["execute as".to_string(), definition.execute_as.clone()],
             vec!["body".to_string(), definition.body.clone()],
         ];
@@ -734,4 +751,44 @@ pub(crate) fn procedure_kind(
         procedure_parse::ProcedureCommand::Alter
         | procedure_parse::ProcedureCommand::CommentOn => StatementKind::AlterProcedure,
     }
+}
+
+/// Validate a procedure's declared return type against its body, reusing the
+/// UDF validator. The ProcedureDefinition is converted to a FunctionDefinition
+/// for the call; the validator only reads name, arguments, returns, body,
+/// strict, and comment, so the procedure-only fields are dropped.
+async fn validate_procedure_return_type(
+    session: &Session,
+    definition: &ProcedureDefinition,
+    database: &str,
+    schema: &str,
+) -> Result<(), EmulatorError> {
+    let function_definition = crate::catalog::FunctionDefinition {
+        name: definition.name.clone(),
+        arguments: definition
+            .arguments
+            .iter()
+            .map(|argument| crate::catalog::FunctionArgument {
+                name: argument.name.clone(),
+                data_type: argument.data_type.clone(),
+                default: argument.default.clone(),
+            })
+            .collect(),
+        returns: definition.returns.clone(),
+        body: definition.body.clone(),
+        secure: definition.secure,
+        memoizable: false,
+        strict: definition.strict,
+        comment: definition.comment.clone(),
+        created_on: definition.created_on,
+        last_altered: definition.last_altered,
+    };
+    udf_rewrite::validate_return_type(session, &function_definition, database, schema)
+        .await
+        .map_err(|error| match error {
+            EmulatorError::FunctionReturnType { declared, actual } => {
+                EmulatorError::ProcedureReturnType { declared, actual }
+            }
+            other => other,
+        })
 }

@@ -41,6 +41,7 @@ pub(crate) struct ParsedCreateProcedure {
     pub(crate) secure: bool,
     pub(crate) temporary: bool,
     pub(crate) strict: bool,
+    pub(crate) volatility: Option<String>,
     pub(crate) execute_as: String,
     pub(crate) name: ObjectName,
     pub(crate) arguments: Vec<ParsedProcedureArgument>,
@@ -282,6 +283,7 @@ pub(crate) fn parse_create(sql: &str) -> Result<ParsedCreateProcedure, EmulatorE
         ParsedReturn::Scalar(parse_type(&type_text)?)
     };
     let mut strict = false;
+    let mut volatility: Option<String> = None;
     let mut comment = None;
     let mut execute_as = "OWNER".to_string();
     loop {
@@ -310,7 +312,12 @@ pub(crate) fn parse_create(sql: &str) -> Result<ParsedCreateProcedure, EmulatorE
             strict = true;
             continue;
         }
-        if scanner.take_keyword("VOLATILE") || scanner.take_keyword("IMMUTABLE") {
+        if scanner.take_keyword("VOLATILE") {
+            volatility = Some("VOLATILE".to_string());
+            continue;
+        }
+        if scanner.take_keyword("IMMUTABLE") {
+            volatility = Some("IMMUTABLE".to_string());
             continue;
         }
         if scanner.take_keyword("COMMENT") {
@@ -390,6 +397,7 @@ pub(crate) fn parse_create(sql: &str) -> Result<ParsedCreateProcedure, EmulatorE
         secure,
         temporary,
         strict,
+        volatility,
         execute_as,
         name,
         arguments,
@@ -683,6 +691,7 @@ pub(crate) fn definition_from_parsed(parsed: &ParsedCreateProcedure) -> Procedur
         body: parsed.body.clone(),
         secure: parsed.secure,
         strict: parsed.strict,
+        volatility: parsed.volatility.clone(),
         execute_as: parsed.execute_as.clone(),
         comment: parsed.comment.clone(),
         created_on: Some(now),

@@ -348,3 +348,18 @@ async fn rejects_scripting_block_with_leading_comment() {
         "expected scripting rejection with comment bypass, got: {err}"
     );
 }
+
+#[tokio::test]
+async fn validates_return_type_at_create() {
+    let mut harness = Harness::new().await;
+    // DECLARE VARCHAR but body returns NUMBER — should be rejected at CREATE.
+    let err = error(
+        &mut harness,
+        "CREATE PROCEDURE p_bad_ret() RETURNS VARCHAR AS 'SELECT 1'",
+    )
+    .await;
+    assert!(
+        err.contains("return type") || err.contains("incompatible") || err.contains("090207") || err.contains("092225"),
+        "expected return type mismatch, got: {err}"
+    );
+}

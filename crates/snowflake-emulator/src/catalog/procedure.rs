@@ -73,6 +73,8 @@ pub struct ProcedureDefinition {
     pub secure: bool,
     #[serde(default)]
     pub strict: bool,
+    #[serde(default)]
+    pub volatility: Option<String>,
     #[serde(default = "default_execute_as")]
     pub execute_as: String,
     #[serde(default)]
