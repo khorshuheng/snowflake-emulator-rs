@@ -1,6 +1,6 @@
-//! `SHOW PRIMARY|UNIQUE|FOREIGN|IMPORTED KEYS` (`sql-reference/sql/show-primary-keys`;
-//! the other three are the key metadata commands clients such as SQLAlchemy
-//! reflect through).
+//! `SHOW PRIMARY|UNIQUE|IMPORTED KEYS` (live 10.44 answers these; the published
+//! `sql-reference/sql/show-primary-keys` page shows an older eight-column shape
+//! without `rely`, which live does not match).
 //!
 //! `sqlparser` has no AST node for the statement, so the clause is read from
 //! the statement text: the `IN` scope carries a table name, which a
@@ -9,9 +9,10 @@
 //! Every surface reads the constraints from the one schema sidecar
 //! (`TableProperties::constraints` / `DerivedConstraints`):
 //! `SHOW PRIMARY KEYS` and `SHOW UNIQUE KEYS` emit one row per key column in
-//! the documented eight-column shape; `SHOW FOREIGN KEYS` and `SHOW IMPORTED
-//! KEYS` emit the seventeen-column reference shape, with the referenced key's
-//! name resolved from the referenced table's own sidecar.
+//! live's nine-column shape; `SHOW IMPORTED KEYS` emits the seventeen-column
+//! reference shape, with the referenced key's name resolved from the referenced
+//! table's own sidecar. `SHOW FOREIGN KEYS` and `SHOW EXPORTED KEYS` are not
+//! answered: live rejects the former as a syntax error.
 
 use std::any::Any;
 
@@ -31,20 +32,23 @@ use crate::model::types::snowflake_name;
 use super::session::Session;
 use super::{Engine, nullable_string_result, show_timestamp};
 
-/// The documented output columns of `SHOW PRIMARY KEYS` and `SHOW UNIQUE KEYS`,
-/// in Snowflake's order.
-const SHOW_KEY_COLUMNS: [&str; 8] = [
+/// The output columns of `SHOW PRIMARY KEYS` and `SHOW UNIQUE KEYS` as live
+/// 10.44 answers them, in order. The published `show-primary-keys` page lists
+/// eight columns without `rely` and with `comment` before `constraint_name`;
+/// live puts `constraint_name` first and adds `rely`.
+const SHOW_KEY_COLUMNS: [&str; 9] = [
     "created_on",
     "database_name",
     "schema_name",
     "table_name",
     "column_name",
     "key_sequence",
-    "comment",
     "constraint_name",
+    "rely",
+    "comment",
 ];
 
-/// The documented output columns of `SHOW IMPORTED KEYS` / `SHOW FOREIGN KEYS`.
+/// The output columns of `SHOW IMPORTED KEYS` as live answers them.
 const SHOW_FOREIGN_KEY_COLUMNS: [&str; 17] = [
     "created_on",
     "pk_database_name",
@@ -70,7 +74,6 @@ const SHOW_FOREIGN_KEY_COLUMNS: [&str; 17] = [
 pub(crate) enum ShowKeysKind {
     Primary,
     Unique,
-    Foreign,
     Imported,
 }
 
@@ -79,13 +82,12 @@ impl ShowKeysKind {
         match self {
             Self::Primary => "PRIMARY KEYS",
             Self::Unique => "UNIQUE KEYS",
-            Self::Foreign => "FOREIGN KEYS",
             Self::Imported => "IMPORTED KEYS",
         }
     }
 
     fn is_foreign(self) -> bool {
-        matches!(self, Self::Foreign | Self::Imported)
+        matches!(self, Self::Imported)
     }
 }
 
@@ -110,11 +112,12 @@ pub(crate) struct ParsedShowKeys {
     pub(crate) scope: ShowKeysScope,
 }
 
-/// Parse one of the four `SHOW … KEYS` forms.
+/// Parse one of the three `SHOW … KEYS` forms live answers.
 ///
 /// `None` means the text is not one of them, so the ordinary parser handles
-/// it. Once a key head matched, an undocumented clause is an error rather than
-/// a silent fallback to the full scope.
+/// it — `SHOW FOREIGN KEYS` falls through here and fails as a syntax error,
+/// the way live answers it. Once a key head matched, an undocumented clause
+/// is an error rather than a silent fallback to the full scope.
 pub(crate) fn parse_show_keys(sql: &str) -> Result<Option<ParsedShowKeys>, EmulatorError> {
     let text = strip_comments(sql);
     let mut scanner = Scanner::new(text.trim());
@@ -134,7 +137,6 @@ pub(crate) fn parse_show_keys(sql: &str) -> Result<Option<ParsedShowKeys>, Emula
     let kind = [
         (ShowKeysKind::Primary, ["PRIMARY", "KEYS"]),
         (ShowKeysKind::Unique, ["UNIQUE", "KEYS"]),
-        (ShowKeysKind::Foreign, ["FOREIGN", "KEYS"]),
         (ShowKeysKind::Imported, ["IMPORTED", "KEYS"]),
     ]
     .into_iter()
@@ -152,7 +154,6 @@ pub(crate) fn parse_show_keys(sql: &str) -> Result<Option<ParsedShowKeys>, Emula
     let words = match kind {
         ShowKeysKind::Primary => ["PRIMARY", "KEYS"],
         ShowKeysKind::Unique => ["UNIQUE", "KEYS"],
-        ShowKeysKind::Foreign => ["FOREIGN", "KEYS"],
         ShowKeysKind::Imported => ["IMPORTED", "KEYS"],
     };
     scanner.expect_keywords(&words)?;
@@ -239,8 +240,8 @@ struct ShowKeyColumnRow {
     table_name: String,
     column_name: String,
     key_sequence: usize,
-    comment: String,
     constraint_name: String,
+    rely: String,
 }
 
 /// The resolved referenced side of a foreign key.
@@ -252,7 +253,7 @@ struct ForeignKeyTargetInfo {
     constraint_name: Option<String>,
 }
 
-/// One row of `SHOW IMPORTED KEYS` / `SHOW FOREIGN KEYS`.
+/// One row of `SHOW IMPORTED KEYS`.
 struct ShowForeignKeyRow {
     created_on: Option<String>,
     pk_database_name: Option<String>,
@@ -270,11 +271,10 @@ struct ShowForeignKeyRow {
     pk_name: Option<String>,
     deferrability: String,
     rely: String,
-    comment: String,
 }
 
 impl Engine {
-    /// `SHOW [TERSE] PRIMARY|UNIQUE|FOREIGN|IMPORTED KEYS [ IN … ]`.
+    /// `SHOW [TERSE] PRIMARY|UNIQUE|IMPORTED KEYS [ IN … ]`.
     pub(crate) async fn show_keys(
         &self,
         session: &Session,
@@ -440,8 +440,11 @@ impl Engine {
                         table_name: table_name.clone(),
                         column_name: column_display_name(columns, key),
                         key_sequence: position + 1,
-                        comment: String::new(),
                         constraint_name: constraint_name.clone(),
+                        // Live reports rely as the strings 'false'/'true' and
+                        // the comment as NULL; the emulator records no
+                        // constraint comments.
+                        rely: if constraint.rely { "true" } else { "false" }.to_string(),
                     });
                 }
             }
@@ -474,8 +477,9 @@ impl Engine {
                     Some(row.table_name),
                     Some(row.column_name),
                     Some(row.key_sequence.to_string()),
-                    Some(row.comment),
                     Some(row.constraint_name),
+                    Some(row.rely),
+                    None,
                 ]
             })
             .collect();
@@ -547,8 +551,7 @@ impl Engine {
                         fk_name: fk_name.clone(),
                         pk_name: target.as_ref().and_then(|t| t.constraint_name.clone()),
                         deferrability: "NOT DEFERRABLE".to_string(),
-                        rely: if constraint.rely { "RELY" } else { "NORELY" }.to_string(),
-                        comment: String::new(),
+                        rely: if constraint.rely { "true" } else { "false" }.to_string(),
                     });
                 }
             }
@@ -591,7 +594,7 @@ impl Engine {
                     row.pk_name,
                     Some(row.deferrability),
                     Some(row.rely),
-                    Some(row.comment),
+                    None,
                 ]
             })
             .collect();

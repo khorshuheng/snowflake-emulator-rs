@@ -22,28 +22,31 @@ its `MATCH` option and its `ON UPDATE`/`ON DELETE` rules. A foreign key whose
 column count differs from its reference column list is refused at DDL, as a
 live account answers; an empty reference list stays legal and takes the
 parent's primary key. Constraint comments are
-not recorded, so every `COMMENT` is `NULL` in the views and blank in `SHOW`.
+not recorded, so every `COMMENT` is `NULL` in the views and in `SHOW`.
 
 ## `SHOW … KEYS`
 
-`SHOW [TERSE] {PRIMARY|UNIQUE|FOREIGN|IMPORTED} KEYS [ IN … ]` accepts the
+`SHOW [TERSE] {PRIMARY|UNIQUE|IMPORTED} KEYS [ IN … ]` accepts the
 documented `IN` scope of `sql-reference/sql/show-primary-keys`:
 `ACCOUNT`, `DATABASE [<db>]`, `SCHEMA [<schema>] | [<db>.<schema>]`,
 `TABLE [<table>]`, and a bare table name. `TERSE` has no effect. An unsupported
 clause (including `IN VIEW` or `IN APPLICATION`) is refused by name rather than
 ignored, and a missing namespace answers `002043` the way the other `SHOW`
-listings do.
+listings do. `SHOW FOREIGN KEYS` is not answered: live rejects it as a syntax
+error, and the emulator falls through to the ordinary parser the same way.
+
+The column shapes below were verified against a live account (10.44.108). The
+published `show-primary-keys` page is stale against live: it lists eight
+columns without `rely` and with `comment` before `constraint_name`.
 
 | Statement | Columns |
 | --- | --- |
-| `SHOW PRIMARY KEYS`, `SHOW UNIQUE KEYS` | `created_on`, `database_name`, `schema_name`, `table_name`, `column_name`, `key_sequence`, `comment`, `constraint_name` |
-| `SHOW IMPORTED KEYS`, `SHOW FOREIGN KEYS` | `created_on`, `pk_database_name`, `pk_schema_name`, `pk_table_name`, `pk_column_name`, `fk_database_name`, `fk_schema_name`, `fk_table_name`, `fk_column_name`, `key_sequence`, `update_rule`, `delete_rule`, `fk_name`, `pk_name`, `deferrability`, `rely`, `comment` |
+| `SHOW PRIMARY KEYS`, `SHOW UNIQUE KEYS` | `created_on`, `database_name`, `schema_name`, `table_name`, `column_name`, `key_sequence`, `constraint_name`, `rely`, `comment` |
+| `SHOW IMPORTED KEYS` | `created_on`, `pk_database_name`, `pk_schema_name`, `pk_table_name`, `pk_column_name`, `fk_database_name`, `fk_schema_name`, `fk_table_name`, `fk_column_name`, `key_sequence`, `update_rule`, `delete_rule`, `fk_name`, `pk_name`, `deferrability`, `rely`, `comment` |
 
 - One row per key column, in the constraint's declaration order: `key_sequence`
   is 1-based, and a composite key yields one row per column. A table with no key
   of the requested kind contributes no rows but keeps the full header.
-- `SHOW IMPORTED KEYS` and `SHOW FOREIGN KEYS` are the same listing under the
-  names the SQLAlchemy Snowflake dialect and earlier clients issue.
 - The referenced side is resolved from the parent table's own sidecar: its
   `database`/`schema`/`table` are reported under their created spelling, its
   `pk_column_name` and `pk_name` come from the matching primary or unique key,
@@ -54,10 +57,18 @@ listings do.
   parent resolves and shadows a permanent namesake, as the session sees it. A
   reference whose target no longer exists keeps the names written in the
   statement and reports `pk_name` as NULL rather than failing the listing.
-- `update_rule` and `delete_rule` report the declared rules, defaulting to
-  `NO ACTION`; `deferrability` is `NOT DEFERRABLE`; `rely` is `NORELY`. The
-  emulator's grammar does not record the other extended constraint properties
-  yet, so those values are constant.
+- `update_rule` and `delete_rule` report the recorded rules, defaulting to
+  `NO ACTION`; `deferrability` is `NOT DEFERRABLE`; `rely` reports `false` or
+  `true` as live does; `comment` is NULL because the emulator records no
+  constraint comments.
+- Live accepts a foreign key whose referential actions are not the defaults
+  (`ON DELETE CASCADE`, `ON UPDATE SET NULL`, `MATCH SIMPLE`, `MATCH PARTIAL`,
+  inline or out-of-line) but records no constraint for it — it is absent from
+  `SHOW IMPORTED KEYS` and every INFORMATION_SCHEMA view. The emulator
+  replicates this: only a foreign key whose actions are all `NO ACTION` and
+  whose match option is `FULL` (or absent) is recorded. `ENFORCED` and
+  `NOT ENFORCED` are accepted and recorded as `ENFORCED` = `NO`, as live
+  answers on standard tables.
 - A table scope naming a view or a missing table answers an
   `ObjectNotFound` error naming the object; a namespace scope lists tables only.
 
@@ -74,9 +85,11 @@ listings do.
 - `TABLE_CONSTRAINTS` covers `PRIMARY KEY`, `UNIQUE` and `FOREIGN KEY`, as its
   `sql-reference/info-schema/table_constraints` page states; `CHECK` has its own
   `CHECK_CONSTRAINTS` view.
-- `IS_DEFERRABLE` and `INITIALLY_DEFERRED` are `NO`; `ENFORCED` is `NO` for the
-  key constraints this view lists (standard tables do not enforce them); `RELY`
-  is `NORELY`.
+- `IS_DEFERRABLE` is `NO`; `INITIALLY_DEFERRED` is `YES` — live 10.44 reports
+  that combination even for non-deferrable constraints, and the emulator
+  mirrors the observed value; `ENFORCED` is `NO` for the key constraints this
+  view lists (standard tables do not enforce them, and live reports `NO` even
+  when the clause `ENFORCED` is written); `RELY` is `NO` or `YES`.
 - `KEY_COLUMN_USAGE.ORDINAL_POSITION` is the key sequence.
   `POSITION_IN_UNIQUE_CONSTRAINT` is the referenced column's 1-based position
   within the primary or unique key the reference matched, and NULL for a
@@ -97,11 +110,11 @@ listings do.
 
 | Case | Here | Live / documented |
 | --- | --- | --- |
-| constraint comments | `NULL` in views, blank in `SHOW` | the `COMMENT` clause is not accepted by this emulator's DDL parser, so no comment can exist |
-| `RELY` | always `NORELY` | `RELY` is a declared constraint property; the emulator does not record it |
+| constraint comments | not recorded: the parser accepts the `COMMENT` clause on a constraint and drops it, so `COMMENT` is `NULL` in the views and in `SHOW` | live accepts and records constraint comments |
+| `RELY` clause | refused: the DDL parser rejects `... RELY` with a parse error, so `rely` is always `false` in `SHOW` and `NO` in `TABLE_CONSTRAINTS` | live accepts `RELY` on primary, unique and foreign keys and records it (`true` / `YES`) |
 | `ENFORCED` on keys | `NO` | hybrid tables enforce keys and report `YES`; the emulator has no hybrid tables |
 | unqualified foreign key target | resolved against the referencing table's schema | resolved against the session's current schema when the DDL ran, which the sidecar does not record |
 | foreign key target staged by an open transaction | `INFORMATION_SCHEMA` resolves the catalog and the session's temporary tables | `SHOW … KEYS` also sees the tables the open transaction has staged |
-| `SHOW UNIQUE KEYS`, `SHOW IMPORTED KEYS`, `SHOW FOREIGN KEYS` column lists | the table above | those pages are not published in Snowflake's markdown documentation index; the column lists match the `SHOW PRIMARY KEYS` eight-column shape and the metadata columns clients read from imported-key results |
-| `KEY_COLUMN_USAGE`, `CONSTRAINT_COLUMN_USAGE` | the SQL-standard shapes above | not listed in Snowflake's current `sql-reference/info-schema` index; provided for clients that read them |
+| `SHOW PRIMARY KEYS` / `SHOW UNIQUE KEYS` column list | the nine-column shape above, verified against live 10.44.108 | the published `show-primary-keys` page lists an older eight-column shape without `rely`; live answers the nine-column shape |
+| `KEY_COLUMN_USAGE`, `CONSTRAINT_COLUMN_USAGE` | the SQL-standard shapes above | not listed in Snowflake's current `sql-reference/info-schema` index and absent from a live account (verified 10.44.108); provided for clients that read them |
 | `SHOW EXPORTED KEYS` | refused as an unknown statement | lists the foreign keys pointing at a table |

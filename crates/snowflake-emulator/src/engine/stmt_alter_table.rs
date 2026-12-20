@@ -998,7 +998,12 @@ pub(crate) fn apply_column_option(
         ColumnOption::Check(constraint) => column.check_sql = Some(constraint.expr.to_string()),
         ColumnOption::ForeignKey(constraint) => {
             check_foreign_key_arity(1, constraint)?;
-            column.references = Some(foreign_key_target(constraint));
+            // A foreign key with non-default actions is accepted but not
+            // recorded, as live answers; the per-column flag stays unset so
+            // DESCRIBE and the derived constraints agree.
+            if foreign_key_is_recorded(constraint) {
+                column.references = Some(foreign_key_target(constraint));
+            }
         }
         ColumnOption::Identity(kind) => {
             // An identity column is not implicitly `NOT NULL`: `show-columns`’
@@ -1169,6 +1174,25 @@ pub(crate) fn check_foreign_key_arity(
     Ok(())
 }
 
+/// Live Snowflake accepts a foreign key whose referential actions are not the
+/// defaults — `ON DELETE CASCADE`, `ON UPDATE SET NULL`, `MATCH SIMPLE`,
+/// `MATCH PARTIAL`, inline or out-of-line — but records no constraint for it:
+/// it is absent from `SHOW IMPORTED KEYS` and from every INFORMATION_SCHEMA
+/// view. Only a foreign key whose actions are all the default `NO ACTION` and
+/// whose match option is `FULL` (or absent) is recorded, so the emulator
+/// skips the others at DDL time rather than reporting rules live never shows.
+pub(crate) fn foreign_key_is_recorded(
+    foreign: &datafusion::sql::sqlparser::ast::ForeignKeyConstraint,
+) -> bool {
+    let (update_rule, delete_rule, match_option) = foreign_key_rules(foreign);
+    let is_default_action = |rule: &Option<String>| {
+        rule.as_deref().is_none_or(|rule| rule == "NO ACTION")
+    };
+    is_default_action(&update_rule)
+        && is_default_action(&delete_rule)
+        && match_option.as_deref().is_none_or(|m| m == "FULL")
+}
+
 /// The `ON UPDATE`, `ON DELETE` and `MATCH` properties of a foreign key; each
 /// `None` is the documented default (`NO ACTION`, `NO ACTION`, `FULL`).
 pub(crate) fn foreign_key_rules(
@@ -1236,6 +1260,9 @@ pub(crate) fn column_constraint_definitions(
             }
             ColumnOption::ForeignKey(foreign) => {
                 check_foreign_key_arity(1, foreign)?;
+                if !foreign_key_is_recorded(foreign) {
+                    continue;
+                }
                 let (update_rule, delete_rule, match_option) = foreign_key_rules(foreign);
                 constraints.push(ConstraintDefinition {
                     name: name(&foreign.name),
@@ -1362,6 +1389,9 @@ fn constraint_definition(
         }
         TableConstraint::ForeignKey(foreign) => {
             check_foreign_key_arity(foreign.columns.len(), foreign)?;
+            if !foreign_key_is_recorded(foreign) {
+                return Ok(None);
+            }
             let (update_rule, delete_rule, match_option) = foreign_key_rules(foreign);
             ConstraintDefinition {
                 name: name(&foreign.name),

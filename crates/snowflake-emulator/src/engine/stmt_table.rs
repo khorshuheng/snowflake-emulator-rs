@@ -8,6 +8,7 @@ use super::stmt_alter_table::column_constraint_definitions;
 use super::stmt_alter_table::column_expr_ident;
 use super::stmt_alter_table::expr_column_keys;
 use super::stmt_alter_table::expression_columns;
+use super::stmt_alter_table::foreign_key_is_recorded;
 use super::stmt_alter_table::foreign_key_rules;
 use super::stmt_alter_table::foreign_key_target;
 use super::stmt_alter_table::normalize_check_constraints;
@@ -848,6 +849,12 @@ fn apply_table_constraints(
                 }
             }
             TableConstraint::ForeignKey(foreign) => {
+                // A foreign key with non-default actions is not recorded (see
+                // foreign_key_is_recorded); the per-column flag stays unset so
+                // the derived-constraints fallback cannot resurrect it.
+                if !foreign_key_is_recorded(foreign) {
+                    continue;
+                }
                 let references = foreign_key_target(foreign);
                 for column in &foreign.columns {
                     let key = column.value.to_lowercase();
@@ -921,6 +928,9 @@ fn collect_constraints(
             }
             TableConstraint::ForeignKey(foreign) => {
                 check_foreign_key_arity(foreign.columns.len(), foreign)?;
+                if !foreign_key_is_recorded(foreign) {
+                    continue;
+                }
                 let (update_rule, delete_rule, match_option) = foreign_key_rules(foreign);
                 constraints.push(ConstraintDefinition {
                     name: name(&foreign.name),

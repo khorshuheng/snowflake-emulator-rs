@@ -509,12 +509,15 @@ impl InformationSchemaTable {
                             Value::from(table.table_display.clone()),
                             Value::from(constraint.kind.label()),
                             Value::from("NO"),
-                            Value::from("NO"),
+                            // Live 10.44 reports INITIALLY_DEFERRED YES even
+                            // when IS_DEFERRABLE is NO; the emulator mirrors
+                            // the observed value rather than the documented one.
+                            Value::from("YES"),
                             Value::from("NO"),
                             Value::Null,
                             table.created_micros.map_or(Value::Null, Value::from),
                             table.last_altered_micros.map_or(Value::Null, Value::from),
-                            Value::from(if constraint.rely { "RELY" } else { "NORELY" }),
+                            Value::from(if constraint.rely { "YES" } else { "NO" }),
                         ]);
                     }
                     InfoSchemaView::KeyColumnUsage => {
