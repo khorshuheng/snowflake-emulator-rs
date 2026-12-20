@@ -7,6 +7,7 @@ use super::stmt_alter_table::column_constraint_definitions;
 use super::stmt_alter_table::column_expr_ident;
 use super::stmt_alter_table::expr_column_keys;
 use super::stmt_alter_table::expression_columns;
+use super::stmt_alter_table::foreign_key_rules;
 use super::stmt_alter_table::foreign_key_target;
 use super::stmt_alter_table::normalize_check_constraints;
 use super::stmt_alter_table::sql_quoted;
@@ -887,6 +888,9 @@ fn collect_constraints(
                 expression: None,
                 enforced_sql: None,
                 references: None,
+                update_rule: None,
+                delete_rule: None,
+                match_option: None,
                 rely: false,
             }),
             TableConstraint::Unique(unique) => constraints.push(ConstraintDefinition {
@@ -900,6 +904,9 @@ fn collect_constraints(
                 expression: None,
                 enforced_sql: None,
                 references: None,
+                update_rule: None,
+                delete_rule: None,
+                match_option: None,
                 rely: false,
             }),
             TableConstraint::Check(check) => {
@@ -911,19 +918,25 @@ fn collect_constraints(
                     covered,
                 ));
             }
-            TableConstraint::ForeignKey(foreign) => constraints.push(ConstraintDefinition {
-                name: name(&foreign.name),
-                kind: ConstraintKind::ForeignKey,
-                columns: foreign
-                    .columns
-                    .iter()
-                    .map(|column| column.value.to_lowercase())
-                    .collect(),
-                expression: None,
-                enforced_sql: None,
-                references: Some(foreign_key_target(foreign)),
-                rely: false,
-            }),
+            TableConstraint::ForeignKey(foreign) => {
+                let (update_rule, delete_rule, match_option) = foreign_key_rules(foreign);
+                constraints.push(ConstraintDefinition {
+                    name: name(&foreign.name),
+                    kind: ConstraintKind::ForeignKey,
+                    columns: foreign
+                        .columns
+                        .iter()
+                        .map(|column| column.value.to_lowercase())
+                        .collect(),
+                    expression: None,
+                    enforced_sql: None,
+                    references: Some(foreign_key_target(foreign)),
+                    update_rule,
+                    delete_rule,
+                    match_option,
+                    rely: false,
+                });
+            }
             _ => {}
         }
     }

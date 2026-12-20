@@ -33,10 +33,15 @@ pub enum InfoSchemaView {
     Stages,
     FileFormats,
     Sequences,
+    TableConstraints,
+    KeyColumnUsage,
+    ConstraintColumnUsage,
+    ReferentialConstraints,
+    CheckConstraints,
 }
 
 impl InfoSchemaView {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 15] = [
         Self::Tables,
         Self::Columns,
         Self::Schemata,
@@ -47,6 +52,11 @@ impl InfoSchemaView {
         Self::Stages,
         Self::FileFormats,
         Self::Sequences,
+        Self::TableConstraints,
+        Self::KeyColumnUsage,
+        Self::ConstraintColumnUsage,
+        Self::ReferentialConstraints,
+        Self::CheckConstraints,
     ];
 
     pub fn name(self) -> &'static str {
@@ -61,6 +71,11 @@ impl InfoSchemaView {
             Self::Stages => "STAGES",
             Self::FileFormats => "FILE_FORMATS",
             Self::Sequences => "SEQUENCES",
+            Self::TableConstraints => "TABLE_CONSTRAINTS",
+            Self::KeyColumnUsage => "KEY_COLUMN_USAGE",
+            Self::ConstraintColumnUsage => "CONSTRAINT_COLUMN_USAGE",
+            Self::ReferentialConstraints => "REFERENTIAL_CONSTRAINTS",
+            Self::CheckConstraints => "CHECK_CONSTRAINTS",
         }
     }
 
@@ -322,6 +337,68 @@ impl InfoSchemaView {
                 text("IS_DEFAULT"),
                 text("BUDGET"),
             ],
+            // `sql-reference/info-schema/table_constraints`: 14 columns.
+            Self::TableConstraints => vec![
+                text("CONSTRAINT_CATALOG"),
+                text("CONSTRAINT_SCHEMA"),
+                text("CONSTRAINT_NAME"),
+                text("TABLE_CATALOG"),
+                text("TABLE_SCHEMA"),
+                text("TABLE_NAME"),
+                text("CONSTRAINT_TYPE"),
+                text("IS_DEFERRABLE"),
+                text("INITIALLY_DEFERRED"),
+                text("ENFORCED"),
+                text("COMMENT"),
+                timestamp("CREATED"),
+                timestamp("LAST_ALTERED"),
+                text("RELY"),
+            ],
+            // The SQL-standard key column usage shape clients read for
+            // constraints: one row per key column, ordered by key sequence.
+            Self::KeyColumnUsage => vec![
+                text("CONSTRAINT_CATALOG"),
+                text("CONSTRAINT_SCHEMA"),
+                text("CONSTRAINT_NAME"),
+                text("TABLE_CATALOG"),
+                text("TABLE_SCHEMA"),
+                text("TABLE_NAME"),
+                text("COLUMN_NAME"),
+                number("ORDINAL_POSITION"),
+                number("POSITION_IN_UNIQUE_CONSTRAINT"),
+            ],
+            Self::ConstraintColumnUsage => vec![
+                text("CONSTRAINT_CATALOG"),
+                text("CONSTRAINT_SCHEMA"),
+                text("CONSTRAINT_NAME"),
+                text("TABLE_CATALOG"),
+                text("TABLE_SCHEMA"),
+                text("TABLE_NAME"),
+                text("COLUMN_NAME"),
+            ],
+            // `sql-reference/info-schema/referential_constraints`: 12 columns.
+            Self::ReferentialConstraints => vec![
+                text("CONSTRAINT_CATALOG"),
+                text("CONSTRAINT_SCHEMA"),
+                text("CONSTRAINT_NAME"),
+                text("UNIQUE_CONSTRAINT_CATALOG"),
+                text("UNIQUE_CONSTRAINT_SCHEMA"),
+                text("UNIQUE_CONSTRAINT_NAME"),
+                text("MATCH_OPTION"),
+                text("UPDATE_RULE"),
+                text("DELETE_RULE"),
+                text("COMMENT"),
+                timestamp("CREATED"),
+                timestamp("LAST_ALTERED"),
+            ],
+            // `sql-reference/info-schema/check_constraints`: 5 columns.
+            Self::CheckConstraints => vec![
+                text("CONSTRAINT_CATALOG"),
+                text("CONSTRAINT_SCHEMA"),
+                text("CONSTRAINT_TABLE"),
+                text("CONSTRAINT_NAME"),
+                text("CHECK_CLAUSE"),
+            ],
         };
         Arc::new(Schema::new(fields))
     }
@@ -342,6 +419,7 @@ struct TempTableEntry {
     name: String,
     columns: Vec<DeclaredColumn>,
     path: std::path::PathBuf,
+    properties: crate::catalog::TableProperties,
 }
 
 impl InformationSchemaTable {
@@ -377,6 +455,7 @@ impl InformationSchemaTable {
                 name,
                 columns: table.columns().to_vec(),
                 path: table.path().to_path_buf(),
+                properties: table.properties().clone(),
             });
         }
         entries
@@ -394,7 +473,209 @@ impl InformationSchemaTable {
             InfoSchemaView::Stages => self.stage_rows(snapshot).await,
             InfoSchemaView::FileFormats => self.file_format_rows(snapshot).await,
             InfoSchemaView::Sequences => Ok(self.sequence_rows(snapshot)),
+            InfoSchemaView::TableConstraints
+            | InfoSchemaView::KeyColumnUsage
+            | InfoSchemaView::ConstraintColumnUsage
+            | InfoSchemaView::ReferentialConstraints
+            | InfoSchemaView::CheckConstraints => self.constraint_rows(snapshot).await,
         }
+    }
+
+    /// One row set for the five constraint views, all rendered from the same
+    /// `TableProperties::effective_constraints` the `SHOW … KEYS` family reads.
+    async fn constraint_rows(
+        &self,
+        snapshot: &CatalogSnapshot,
+    ) -> Result<Vec<Vec<Value>>, EmulatorError> {
+        let tables = self.constraint_tables(snapshot).await;
+        let mut rows = Vec::new();
+        for table in &tables {
+            let constraints = table.properties.effective_constraints(&table.columns);
+            for (index, constraint) in constraints.iter().enumerate() {
+                let name = constraint.resolved_name(&table.table_key, index);
+                match self.view {
+                    InfoSchemaView::TableConstraints => {
+                        // `table_constraints` documents PRIMARY KEY, FOREIGN KEY
+                        // and UNIQUE; CHECK has its own view.
+                        if constraint.kind == crate::catalog::ConstraintKind::Check {
+                            continue;
+                        }
+                        rows.push(vec![
+                            Value::from(table.database_display.clone()),
+                            Value::from(table.schema_display.clone()),
+                            Value::from(name),
+                            Value::from(table.database_display.clone()),
+                            Value::from(table.schema_display.clone()),
+                            Value::from(table.table_display.clone()),
+                            Value::from(constraint.kind.label()),
+                            Value::from("NO"),
+                            Value::from("NO"),
+                            Value::from("NO"),
+                            Value::Null,
+                            table.created_micros.map_or(Value::Null, Value::from),
+                            table.last_altered_micros.map_or(Value::Null, Value::from),
+                            Value::from(if constraint.rely { "RELY" } else { "NORELY" }),
+                        ]);
+                    }
+                    InfoSchemaView::KeyColumnUsage => {
+                        if constraint.kind == crate::catalog::ConstraintKind::Check {
+                            continue;
+                        }
+                        for (position, key) in constraint.columns.iter().enumerate() {
+                            rows.push(vec![
+                                Value::from(table.database_display.clone()),
+                                Value::from(table.schema_display.clone()),
+                                Value::from(name.clone()),
+                                Value::from(table.database_display.clone()),
+                                Value::from(table.schema_display.clone()),
+                                Value::from(table.table_display.clone()),
+                                Value::from(crate::catalog::column_display_name(
+                                    &table.columns,
+                                    key,
+                                )),
+                                Value::from((position + 1) as i64),
+                                if constraint.kind == crate::catalog::ConstraintKind::ForeignKey {
+                                    Value::from((position + 1) as i64)
+                                } else {
+                                    Value::Null
+                                },
+                            ]);
+                        }
+                    }
+                    InfoSchemaView::ConstraintColumnUsage => {
+                        for key in &constraint.columns {
+                            rows.push(vec![
+                                Value::from(table.database_display.clone()),
+                                Value::from(table.schema_display.clone()),
+                                Value::from(name.clone()),
+                                Value::from(table.database_display.clone()),
+                                Value::from(table.schema_display.clone()),
+                                Value::from(table.table_display.clone()),
+                                Value::from(crate::catalog::column_display_name(
+                                    &table.columns,
+                                    key,
+                                )),
+                            ]);
+                        }
+                    }
+                    InfoSchemaView::ReferentialConstraints => {
+                        if constraint.kind != crate::catalog::ConstraintKind::ForeignKey {
+                            continue;
+                        }
+                        let target = resolve_foreign_key_target(
+                            snapshot,
+                            &table.database_key,
+                            &table.schema_key,
+                            constraint,
+                        );
+                        rows.push(vec![
+                            Value::from(table.database_display.clone()),
+                            Value::from(table.schema_display.clone()),
+                            Value::from(name),
+                            target
+                                .as_ref()
+                                .map_or(Value::Null, |t| Value::from(t.database_name.clone())),
+                            target
+                                .as_ref()
+                                .map_or(Value::Null, |t| Value::from(t.schema_name.clone())),
+                            target
+                                .as_ref()
+                                .and_then(|t| t.constraint_name.clone())
+                                .map_or(Value::Null, Value::from),
+                            Value::from(
+                                constraint
+                                    .match_option
+                                    .clone()
+                                    .unwrap_or_else(|| "FULL".to_string()),
+                            ),
+                            Value::from(
+                                constraint
+                                    .update_rule
+                                    .clone()
+                                    .unwrap_or_else(|| "NO ACTION".to_string()),
+                            ),
+                            Value::from(
+                                constraint
+                                    .delete_rule
+                                    .clone()
+                                    .unwrap_or_else(|| "NO ACTION".to_string()),
+                            ),
+                            Value::Null,
+                            table.created_micros.map_or(Value::Null, Value::from),
+                            table.last_altered_micros.map_or(Value::Null, Value::from),
+                        ]);
+                    }
+                    InfoSchemaView::CheckConstraints => {
+                        if constraint.kind != crate::catalog::ConstraintKind::Check {
+                            continue;
+                        }
+                        rows.push(vec![
+                            Value::from(table.database_display.clone()),
+                            Value::from(table.schema_display.clone()),
+                            Value::from(table.table_display.clone()),
+                            Value::from(name),
+                            constraint
+                                .expression
+                                .clone()
+                                .map_or(Value::Null, Value::from),
+                        ]);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(rows)
+    }
+
+    /// Every table of this database with the metadata the constraint views
+    /// project, the session's temporary tables shadowing a permanent name.
+    async fn constraint_tables(&self, snapshot: &CatalogSnapshot) -> Vec<ConstraintTableEntry> {
+        let mut entries = Vec::new();
+        for database in &snapshot.databases {
+            if !self.database_matches(&database.name) {
+                continue;
+            }
+            for schema in &database.schemas {
+                if schema.name == "information_schema" {
+                    continue;
+                }
+                let temp_tables = self.session_temp_tables(&database.name, &schema.name).await;
+                for table in &temp_tables {
+                    let stats = self.stats(&table.path).await;
+                    entries.push(ConstraintTableEntry {
+                        database_key: database.name.clone(),
+                        schema_key: schema.name.clone(),
+                        database_display: database.display.clone(),
+                        schema_display: schema.display.clone(),
+                        table_key: table.name.clone(),
+                        table_display: crate::model::types::snowflake_name(&table.name),
+                        columns: table.columns.clone(),
+                        properties: table.properties.clone(),
+                        created_micros: stats.as_ref().and_then(|s| s.created_micros),
+                        last_altered_micros: stats.as_ref().and_then(|s| s.last_altered_micros),
+                    });
+                }
+                for table in &schema.tables {
+                    if temp_tables.iter().any(|temp| temp.name == table.name) {
+                        continue;
+                    }
+                    let stats = self.stats(&table.path).await;
+                    entries.push(ConstraintTableEntry {
+                        database_key: database.name.clone(),
+                        schema_key: schema.name.clone(),
+                        database_display: database.display.clone(),
+                        schema_display: schema.display.clone(),
+                        table_key: table.name.clone(),
+                        table_display: table.properties.display(&table.name),
+                        columns: table.columns.clone(),
+                        properties: table.properties.clone(),
+                        created_micros: stats.as_ref().and_then(|s| s.created_micros),
+                        last_altered_micros: stats.as_ref().and_then(|s| s.last_altered_micros),
+                    });
+                }
+            }
+        }
+        entries
     }
 
     /// `INFORMATION_SCHEMA.SEQUENCES`: the named sequence sidecars, one row
@@ -1346,6 +1627,130 @@ fn return_type_details(
         SnowflakeType::Integer => (None, Some(38), Some(0)),
         _ => (None, None, None),
     }
+}
+
+/// One table's metadata for the constraint views.
+struct ConstraintTableEntry {
+    database_key: String,
+    schema_key: String,
+    database_display: String,
+    schema_display: String,
+    table_key: String,
+    table_display: String,
+    columns: Vec<DeclaredColumn>,
+    properties: crate::catalog::TableProperties,
+    created_micros: Option<i64>,
+    last_altered_micros: Option<i64>,
+}
+
+/// The referenced side of a foreign key, resolved against the catalog
+/// snapshot.
+struct SnapshotForeignKeyTarget {
+    database_name: String,
+    schema_name: String,
+    constraint_name: Option<String>,
+}
+
+/// Resolve the table and key a foreign key references using the snapshot the
+/// information-schema scan already holds. The rules mirror the `SHOW … KEYS`
+/// resolution: an unqualified name is in the referencing table's schema, and a
+/// missing target keeps its written name with no constraint name.
+fn resolve_foreign_key_target(
+    snapshot: &CatalogSnapshot,
+    referencing_database: &str,
+    referencing_schema: &str,
+    constraint: &crate::catalog::ConstraintDefinition,
+) -> Option<SnapshotForeignKeyTarget> {
+    let reference = constraint.foreign_key_reference()?;
+    let keys = reference.table_keys();
+    let display = reference.table_display();
+    let (database_key, schema_key, written_table_display) = match keys.as_slice() {
+        [table] => (
+            referencing_database.to_string(),
+            referencing_schema.to_string(),
+            display
+                .last()
+                .cloned()
+                .unwrap_or_else(|| crate::model::types::snowflake_name(table)),
+        ),
+        [schema, table] => (
+            referencing_database.to_string(),
+            schema.clone(),
+            display
+                .last()
+                .cloned()
+                .unwrap_or_else(|| crate::model::types::snowflake_name(table)),
+        ),
+        [database, schema, table] => (
+            database.clone(),
+            schema.clone(),
+            display
+                .last()
+                .cloned()
+                .unwrap_or_else(|| crate::model::types::snowflake_name(table)),
+        ),
+        _ => return None,
+    };
+    let database = snapshot
+        .databases
+        .iter()
+        .find(|database| database.name.eq_ignore_ascii_case(&database_key));
+    let schema = database.and_then(|database| {
+        database
+            .schemas
+            .iter()
+            .find(|schema| schema.name.eq_ignore_ascii_case(&schema_key))
+    });
+    let database_name = database
+        .map(|database| database.display.clone())
+        .unwrap_or_else(|| crate::model::types::snowflake_name(&database_key));
+    let schema_name = schema
+        .map(|schema| schema.display.clone())
+        .unwrap_or_else(|| crate::model::types::snowflake_name(&schema_key));
+    let Some(table) = schema.and_then(|schema| {
+        schema
+            .tables
+            .iter()
+            .find(|table| table.properties.display(&table.name) == written_table_display)
+            .or_else(|| {
+                schema.tables.iter().find(|table| {
+                    table
+                        .properties
+                        .display(&table.name)
+                        .eq_ignore_ascii_case(&written_table_display)
+                })
+            })
+    }) else {
+        return Some(SnapshotForeignKeyTarget {
+            database_name,
+            schema_name,
+            constraint_name: None,
+        });
+    };
+    let constraints = table.properties.effective_constraints(&table.columns);
+    let mut referred_keys = reference.column_keys();
+    if referred_keys.is_empty()
+        && let Some(primary) = constraints
+            .iter()
+            .find(|constraint| constraint.kind == crate::catalog::ConstraintKind::PrimaryKey)
+    {
+        referred_keys = primary.columns.clone();
+    }
+    let constraint_name = constraints
+        .iter()
+        .enumerate()
+        .find(|(_, candidate)| {
+            matches!(
+                candidate.kind,
+                crate::catalog::ConstraintKind::PrimaryKey | crate::catalog::ConstraintKind::Unique
+            ) && candidate.columns == referred_keys
+        })
+        .map(|(index, candidate)| candidate.resolved_name(&table.name, index));
+    Some(SnapshotForeignKeyTarget {
+        database_name,
+        schema_name,
+        constraint_name,
+    })
 }
 
 fn information_schema_table_row(database: &DatabaseSnapshot, view: InfoSchemaView) -> Vec<Value> {

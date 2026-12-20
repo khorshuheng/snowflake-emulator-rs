@@ -1,0 +1,96 @@
+# Constraint metadata
+
+What the emulator answers for table constraints, what it reads from where, and
+where it differs from a live Snowflake account. The surfaces are `SHOW … KEYS`,
+`INFORMATION_SCHEMA`'s constraint views, `DESCRIBE TABLE` and `GET_DDL`.
+
+## One sidecar
+
+Every surface reads `TableProperties::constraints` (or the per-column flags
+derived by `TableProperties::derived_constraints` for a table written before
+constraint definitions were recorded) — see `TableProperties::effective_constraints`.
+`DESCRIBE TABLE` prints the per-column flags, `GET_DDL` prints the recorded
+constraints, and the `SHOW`/`INFORMATION_SCHEMA` key surfaces iterate the same
+list, so a constraint added, renamed or dropped by `ALTER TABLE` appears once in
+all of them.
+
+The sidecar records for each constraint its kind (`PRIMARY KEY`, `UNIQUE`,
+`FOREIGN KEY`, `CHECK`), its columns in declaration order, its explicit name
+(generated names are `SYS_CONSTRAINT_<TABLE>_<KIND>_<N>`), and for a check its
+expression. A foreign key also records its rendered target (`TABLE(COL, ...)`),
+its `MATCH` option and its `ON UPDATE`/`ON DELETE` rules. Constraint comments are
+not recorded, so every `COMMENT` is `NULL` in the views and blank in `SHOW`.
+
+## `SHOW … KEYS`
+
+`SHOW [TERSE] {PRIMARY|UNIQUE|FOREIGN|IMPORTED} KEYS [ IN … ]` accepts the
+documented `IN` scope of `sql-reference/sql/show-primary-keys`:
+`ACCOUNT`, `DATABASE [<db>]`, `SCHEMA [<schema>] | [<db>.<schema>]`,
+`TABLE [<table>]`, and a bare table name. `TERSE` has no effect. An unsupported
+clause (including `IN VIEW` or `IN APPLICATION`) is refused by name rather than
+ignored, and a missing namespace answers `002043` the way the other `SHOW`
+listings do.
+
+| Statement | Columns |
+| --- | --- |
+| `SHOW PRIMARY KEYS`, `SHOW UNIQUE KEYS` | `created_on`, `database_name`, `schema_name`, `table_name`, `column_name`, `key_sequence`, `comment`, `constraint_name` |
+| `SHOW IMPORTED KEYS`, `SHOW FOREIGN KEYS` | `created_on`, `pk_database_name`, `pk_schema_name`, `pk_table_name`, `pk_column_name`, `fk_database_name`, `fk_schema_name`, `fk_table_name`, `fk_column_name`, `key_sequence`, `update_rule`, `delete_rule`, `fk_name`, `pk_name`, `deferrability`, `rely`, `comment` |
+
+- One row per key column, in the constraint's declaration order: `key_sequence`
+  is 1-based, and a composite key yields one row per column. A table with no key
+  of the requested kind contributes no rows but keeps the full header.
+- `SHOW IMPORTED KEYS` and `SHOW FOREIGN KEYS` are the same listing under the
+  names the SQLAlchemy Snowflake dialect and earlier clients issue.
+- The referenced side is resolved from the parent table's own sidecar: its
+  `database`/`schema`/`table` are reported under their created spelling, its
+  `pk_column_name` and `pk_name` come from the matching primary or unique key,
+  and a reference without a column list takes the parent's primary key. A
+  reference whose target no longer exists keeps the names written in the
+  statement and reports `pk_name` as NULL rather than failing the listing.
+- `update_rule` and `delete_rule` report the declared rules, defaulting to
+  `NO ACTION`; `deferrability` is `NOT DEFERRABLE`; `rely` is `NORELY`. The
+  emulator's grammar does not record the other extended constraint properties
+  yet, so those values are constant.
+- A table scope naming a view or a missing table answers an
+  `ObjectNotFound` error naming the object; a namespace scope lists tables only.
+
+## `INFORMATION_SCHEMA` views
+
+| View | Columns |
+| --- | --- |
+| `TABLE_CONSTRAINTS` | `CONSTRAINT_CATALOG`, `CONSTRAINT_SCHEMA`, `CONSTRAINT_NAME`, `TABLE_CATALOG`, `TABLE_SCHEMA`, `TABLE_NAME`, `CONSTRAINT_TYPE`, `IS_DEFERRABLE`, `INITIALLY_DEFERRED`, `ENFORCED`, `COMMENT`, `CREATED`, `LAST_ALTERED`, `RELY` |
+| `KEY_COLUMN_USAGE` | `CONSTRAINT_CATALOG`, `CONSTRAINT_SCHEMA`, `CONSTRAINT_NAME`, `TABLE_CATALOG`, `TABLE_SCHEMA`, `TABLE_NAME`, `COLUMN_NAME`, `ORDINAL_POSITION`, `POSITION_IN_UNIQUE_CONSTRAINT` |
+| `CONSTRAINT_COLUMN_USAGE` | `CONSTRAINT_CATALOG`, `CONSTRAINT_SCHEMA`, `CONSTRAINT_NAME`, `TABLE_CATALOG`, `TABLE_SCHEMA`, `TABLE_NAME`, `COLUMN_NAME` |
+| `REFERENTIAL_CONSTRAINTS` | `CONSTRAINT_CATALOG`, `CONSTRAINT_SCHEMA`, `CONSTRAINT_NAME`, `UNIQUE_CONSTRAINT_CATALOG`, `UNIQUE_CONSTRAINT_SCHEMA`, `UNIQUE_CONSTRAINT_NAME`, `MATCH_OPTION`, `UPDATE_RULE`, `DELETE_RULE`, `COMMENT`, `CREATED`, `LAST_ALTERED` |
+| `CHECK_CONSTRAINTS` | `CONSTRAINT_CATALOG`, `CONSTRAINT_SCHEMA`, `CONSTRAINT_TABLE`, `CONSTRAINT_NAME`, `CHECK_CLAUSE` |
+
+- `TABLE_CONSTRAINTS` covers `PRIMARY KEY`, `UNIQUE` and `FOREIGN KEY`, as its
+  `sql-reference/info-schema/table_constraints` page states; `CHECK` has its own
+  `CHECK_CONSTRAINTS` view.
+- `IS_DEFERRABLE` and `INITIALLY_DEFERRED` are `NO`; `ENFORCED` is `NO` for the
+  key constraints this view lists (standard tables do not enforce them); `RELY`
+  is `NORELY`.
+- `KEY_COLUMN_USAGE.ORDINAL_POSITION` is the key sequence, and
+  `POSITION_IN_UNIQUE_CONSTRAINT` is the matching position for a foreign key and
+  NULL for a primary or unique key.
+- `REFERENTIAL_CONSTRAINTS` reports the parent's constraint name in
+  `UNIQUE_CONSTRAINT_NAME` when the referenced table and matching primary/unique
+  key exist. `MATCH_OPTION`, `UPDATE_RULE` and `DELETE_RULE` report the recorded
+  property with the documented defaults `FULL` and `NO ACTION`.
+- `CONSTRAINT_COLUMN_USAGE` includes every constraint kind, checks included;
+  `KEY_COLUMN_USAGE` covers key constraints only.
+- `CREATED` and `LAST_ALTERED` come from the table's Delta statistics, because
+  constraints recorded by `ALTER TABLE ADD CONSTRAINT` do not carry their own
+  creation time.
+
+## Where it differs
+
+| Case | Here | Live / documented |
+| --- | --- | --- |
+| constraint comments | `NULL` in views, blank in `SHOW` | the `COMMENT` clause is not accepted by this emulator's DDL parser, so no comment can exist |
+| `RELY` | always `NORELY` | `RELY` is a declared constraint property; the emulator does not record it |
+| `ENFORCED` on keys | `NO` | hybrid tables enforce keys and report `YES`; the emulator has no hybrid tables |
+| unqualified foreign key target | resolved against the referencing table's schema | resolved against the session's current schema when the DDL ran, which the sidecar does not record |
+| `SHOW UNIQUE KEYS`, `SHOW IMPORTED KEYS`, `SHOW FOREIGN KEYS` column lists | the table above | those pages are not published in Snowflake's markdown documentation index; the column lists match the `SHOW PRIMARY KEYS` eight-column shape and the metadata columns clients read from imported-key results |
+| `KEY_COLUMN_USAGE`, `CONSTRAINT_COLUMN_USAGE` | the SQL-standard shapes above | not listed in Snowflake's current `sql-reference/info-schema` index; provided for clients that read them |
+| `SHOW EXPORTED KEYS` | refused as an unknown statement | lists the foreign keys pointing at a table |

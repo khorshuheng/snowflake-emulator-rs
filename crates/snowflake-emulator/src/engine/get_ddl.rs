@@ -484,11 +484,7 @@ fn printed_constraints(
     columns: &[DeclaredColumn],
     properties: &TableProperties,
 ) -> Vec<ConstraintDefinition> {
-    let constraints = if properties.constraints.is_empty() {
-        TableProperties::derived_constraints(columns)
-    } else {
-        properties.constraints.clone()
-    };
+    let constraints = properties.effective_constraints(columns).into_owned();
     let keys: Vec<Vec<String>> = constraints
         .iter()
         .filter(|constraint| constraint.kind == ConstraintKind::PrimaryKey)

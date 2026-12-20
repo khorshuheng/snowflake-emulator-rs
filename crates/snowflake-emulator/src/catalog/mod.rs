@@ -436,6 +436,17 @@ pub struct ConstraintDefinition {
     /// `FOREIGN KEY` target, rendered as `TABLE(COL, ...)`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub references: Option<String>,
+    /// `FOREIGN KEY ... ON UPDATE <rule>`; `None` is the documented default,
+    /// `NO ACTION`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_rule: Option<String>,
+    /// `FOREIGN KEY ... ON DELETE <rule>`; `None` is the documented default,
+    /// `NO ACTION`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delete_rule: Option<String>,
+    /// `FOREIGN KEY ... MATCH <kind>`; `None` is the documented default, `FULL`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_option: Option<String>,
     /// `RELY` property; metadata only, as on standard tables.
     #[serde(default)]
     pub rely: bool,
@@ -450,8 +461,23 @@ impl ConstraintDefinition {
             expression: Some(expression),
             enforced_sql: None,
             references: None,
+            update_rule: None,
+            delete_rule: None,
+            match_option: None,
             rely: false,
         }
+    }
+
+    /// The parsed `FOREIGN KEY` target, or `None` for a constraint that is not
+    /// a foreign key (or whose stored target predates this parser).
+    ///
+    /// The rendered [`Self::references`] text is the only stored form, so every
+    /// surface that needs the referenced parts parses it here.
+    pub fn foreign_key_reference(&self) -> Option<ForeignKeyReference> {
+        if self.kind != ConstraintKind::ForeignKey {
+            return None;
+        }
+        parse_foreign_key_reference(self.references.as_deref()?)
     }
 
     /// Name used in messages and by `DROP`/`RENAME CONSTRAINT` when the
@@ -467,6 +493,76 @@ impl ConstraintDefinition {
             ),
         }
     }
+}
+
+/// A parsed `FOREIGN KEY` target: the referenced table name parts and columns,
+/// each carrying the quote style it was written with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForeignKeyReference {
+    pub table: Vec<datafusion::sql::sqlparser::ast::Ident>,
+    pub columns: Vec<datafusion::sql::sqlparser::ast::Ident>,
+}
+
+impl ForeignKeyReference {
+    /// Storage keys (lower-cased) of the referenced table name parts.
+    pub fn table_keys(&self) -> Vec<String> {
+        self.table
+            .iter()
+            .map(|ident| ident.value.to_lowercase())
+            .collect()
+    }
+
+    /// Snowflake-visible spellings of the referenced table name parts.
+    pub fn table_display(&self) -> Vec<String> {
+        self.table
+            .iter()
+            .map(crate::model::ident::display_ident)
+            .collect()
+    }
+
+    /// Storage keys (lower-cased) of the referenced column names.
+    pub fn column_keys(&self) -> Vec<String> {
+        self.columns
+            .iter()
+            .map(|ident| ident.value.to_lowercase())
+            .collect()
+    }
+}
+
+/// Parse the stored [`ConstraintDefinition::references`] text by handing it to
+/// the same parser that read the DDL: a synthetic foreign key clause keeps
+/// quoting and qualified names exactly as the statement wrote them.
+fn parse_foreign_key_reference(references: &str) -> Option<ForeignKeyReference> {
+    use datafusion::sql::sqlparser::ast::{Statement, TableConstraint};
+    use datafusion::sql::sqlparser::dialect::SnowflakeDialect;
+    use datafusion::sql::sqlparser::parser::Parser;
+
+    let sql = format!("CREATE TABLE sfemu_ref (a INT, FOREIGN KEY (a) REFERENCES {references})");
+    let statements = Parser::parse_sql(&SnowflakeDialect {}, &sql).ok()?;
+    let Some(Statement::CreateTable(create)) = statements.into_iter().next() else {
+        return None;
+    };
+    create.constraints.into_iter().find_map(|constraint| {
+        let TableConstraint::ForeignKey(foreign) = constraint else {
+            return None;
+        };
+        Some(ForeignKeyReference {
+            table: crate::model::ident::idents(&foreign.foreign_table)
+                .into_iter()
+                .cloned()
+                .collect(),
+            columns: foreign.referred_columns,
+        })
+    })
+}
+
+/// The Snowflake-visible name of a column storage key.
+pub fn column_display_name(columns: &[DeclaredColumn], key: &str) -> String {
+    columns
+        .iter()
+        .find(|column| column.name == key)
+        .map(|column| column.display_name())
+        .unwrap_or_else(|| crate::model::types::snowflake_name(key))
 }
 
 /// Table-level DDL metadata that Snowflake surfaces through `SHOW TABLES`,
@@ -530,6 +626,9 @@ impl TableProperties {
                 expression: None,
                 enforced_sql: None,
                 references: None,
+                update_rule: None,
+                delete_rule: None,
+                match_option: None,
                 rely: false,
             });
         }
@@ -542,6 +641,9 @@ impl TableProperties {
                     expression: None,
                     enforced_sql: None,
                     references: None,
+                    update_rule: None,
+                    delete_rule: None,
+                    match_option: None,
                     rely: false,
                 });
             }
@@ -553,6 +655,9 @@ impl TableProperties {
                     expression: None,
                     enforced_sql: None,
                     references: Some(references.clone()),
+                    update_rule: None,
+                    delete_rule: None,
+                    match_option: None,
                     rely: false,
                 });
             }
@@ -565,6 +670,19 @@ impl TableProperties {
             }
         }
         constraints
+    }
+
+    /// The constraints that describe the table: the recorded definitions, or
+    /// the per-column flags for a sidecar written before definitions existed.
+    pub fn effective_constraints<'a>(
+        &'a self,
+        columns: &'a [DeclaredColumn],
+    ) -> std::borrow::Cow<'a, [ConstraintDefinition]> {
+        if self.constraints.is_empty() {
+            std::borrow::Cow::Owned(Self::derived_constraints(columns))
+        } else {
+            std::borrow::Cow::Borrowed(self.constraints.as_slice())
+        }
     }
 
     /// The `CHECK` constraints that have to hold on every written row.

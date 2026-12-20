@@ -771,6 +771,437 @@ async fn show_primary_keys_tracks_alter_table_constraints() {
     assert!(rows(&harness.exec("SHOW PRIMARY KEYS IN TABLE pk_alter").await).is_empty());
 }
 
+/// `SHOW UNIQUE KEYS` reports the same eight-column shape as `SHOW PRIMARY
+/// KEYS`, one row per key column in declaration order, across the same scopes
+/// and `ALTER TABLE` changes.
+#[tokio::test]
+async fn show_unique_keys_reports_key_columns() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE TABLE uk_empty (a INT)").await;
+    let empty = harness.exec("SHOW UNIQUE KEYS IN TABLE uk_empty").await;
+    assert_eq!(
+        column_names(&empty),
+        vec![
+            "created_on",
+            "database_name",
+            "schema_name",
+            "table_name",
+            "column_name",
+            "key_sequence",
+            "comment",
+            "constraint_name",
+        ]
+    );
+    assert!(rows(&empty).is_empty());
+
+    harness
+        .exec(
+            "CREATE TABLE uk_simple (email VARCHAR UNIQUE, a INT, b INT, \
+             CONSTRAINT uk_ab UNIQUE (b, a))",
+        )
+        .await;
+    let shown = rows(&harness.exec("SHOW UNIQUE KEYS IN TABLE uk_simple").await);
+    assert_eq!(shown.len(), 3, "{shown:?}");
+    assert_eq!(shown[0][4], "EMAIL");
+    assert_eq!(shown[0][5], "1");
+    assert_eq!(shown[0][7], "SYS_CONSTRAINT_UK_SIMPLE_UNIQUE_1");
+    assert_eq!(shown[1][4], "B");
+    assert_eq!(shown[1][5], "1");
+    assert_eq!(shown[1][7], "UK_AB");
+    assert_eq!(shown[2][4], "A");
+    assert_eq!(shown[2][5], "2");
+    assert_eq!(shown[2][7], "UK_AB");
+
+    // `TERSE` is accepted with no effect, and `IN SCHEMA` lists the schema.
+    let terse = harness
+        .exec("SHOW TERSE UNIQUE KEYS IN TABLE uk_simple")
+        .await;
+    assert_eq!(column_names(&terse), column_names(&empty));
+    assert_eq!(rows(&terse), shown);
+    assert_eq!(
+        rows(&harness.exec("SHOW UNIQUE KEYS IN SCHEMA").await).len(),
+        3
+    );
+
+    // A constraint added, renamed and dropped by `ALTER TABLE` is visible.
+    harness
+        .exec("ALTER TABLE uk_simple ADD CONSTRAINT uk_a UNIQUE (a)")
+        .await;
+    assert!(
+        rows(&harness.exec("SHOW UNIQUE KEYS IN TABLE uk_simple").await)
+            .iter()
+            .any(|row| row[7] == "UK_A" && row[4] == "A")
+    );
+    harness
+        .exec("ALTER TABLE uk_simple RENAME CONSTRAINT uk_a TO uk_r")
+        .await;
+    assert!(
+        rows(&harness.exec("SHOW UNIQUE KEYS IN TABLE uk_simple").await)
+            .iter()
+            .any(|row| row[7] == "UK_R" && row[4] == "A")
+    );
+    harness
+        .exec("ALTER TABLE uk_simple DROP CONSTRAINT uk_r")
+        .await;
+    assert!(
+        !rows(&harness.exec("SHOW UNIQUE KEYS IN TABLE uk_simple").await)
+            .iter()
+            .any(|row| row[7] == "UK_R")
+    );
+}
+
+/// `SHOW IMPORTED KEYS` and its `SHOW FOREIGN KEYS` alias report the
+/// seventeen-column reference shape: composite columns in key order, the
+/// referenced key's name and columns from the parent sidecar, and the declared
+/// update/delete rules.
+#[tokio::test]
+async fn show_imported_and_foreign_keys_report_the_reference() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE TABLE fk_parent (id1 INT, id2 INT, CONSTRAINT fk_parent_pk PRIMARY KEY (id1, id2))")
+        .await;
+    harness
+        .exec(
+            "CREATE TABLE fk_child (px INT, py INT, v VARCHAR, \
+             CONSTRAINT fk_child_ref FOREIGN KEY (px, py) REFERENCES fk_parent (id1, id2) \
+             MATCH SIMPLE ON DELETE CASCADE ON UPDATE SET NULL)",
+        )
+        .await;
+    harness
+        .exec(
+            "CREATE TABLE fk_default (a INT, b INT, \
+             FOREIGN KEY (a, b) REFERENCES fk_parent)",
+        )
+        .await;
+
+    let result = harness.exec("SHOW IMPORTED KEYS IN TABLE fk_child").await;
+    assert_eq!(
+        column_names(&result),
+        vec![
+            "created_on",
+            "pk_database_name",
+            "pk_schema_name",
+            "pk_table_name",
+            "pk_column_name",
+            "fk_database_name",
+            "fk_schema_name",
+            "fk_table_name",
+            "fk_column_name",
+            "key_sequence",
+            "update_rule",
+            "delete_rule",
+            "fk_name",
+            "pk_name",
+            "deferrability",
+            "rely",
+            "comment",
+        ]
+    );
+    let shown = rows(&result);
+    assert_eq!(shown.len(), 2, "{shown:?}");
+    assert!(!shown[0][0].is_empty(), "created_on: {shown:?}");
+    assert_eq!(shown[0][1], "EMULATOR_DB");
+    assert_eq!(shown[0][2], "PUBLIC");
+    assert_eq!(shown[0][3], "FK_PARENT");
+    assert_eq!(shown[0][4], "ID1");
+    assert_eq!(shown[0][5], "EMULATOR_DB");
+    assert_eq!(shown[0][6], "PUBLIC");
+    assert_eq!(shown[0][7], "FK_CHILD");
+    assert_eq!(shown[0][8], "PX");
+    assert_eq!(shown[0][9], "1");
+    assert_eq!(shown[0][10], "SET NULL");
+    assert_eq!(shown[0][11], "CASCADE");
+    assert_eq!(shown[0][12], "FK_CHILD_REF");
+    assert_eq!(shown[0][13], "FK_PARENT_PK");
+    assert_eq!(shown[0][14], "NOT DEFERRABLE");
+    assert_eq!(shown[0][15], "NORELY");
+    assert_eq!(shown[0][16], "");
+    assert_eq!(shown[1][4], "ID2");
+    assert_eq!(shown[1][8], "PY");
+    assert_eq!(shown[1][9], "2");
+
+    // `SHOW FOREIGN KEYS` is the same statement under its other documented name.
+    let foreign = harness.exec("SHOW FOREIGN KEYS IN TABLE fk_child").await;
+    assert_eq!(column_names(&foreign), column_names(&result));
+    assert_eq!(rows(&foreign), shown);
+
+    // Without a referred column list, the parent's primary key supplies the
+    // columns and name; the documented defaults fill the rule columns.
+    let defaulted = rows(&harness.exec("SHOW IMPORTED KEYS IN TABLE fk_default").await);
+    assert_eq!(defaulted.len(), 2, "{defaulted:?}");
+    assert_eq!(defaulted[0][4], "ID1");
+    assert_eq!(defaulted[0][8], "A");
+    assert_eq!(defaulted[0][10], "NO ACTION");
+    assert_eq!(defaulted[0][11], "NO ACTION");
+    assert_eq!(defaulted[0][13], "FK_PARENT_PK");
+    assert_eq!(defaulted[1][4], "ID2");
+    assert_eq!(defaulted[1][8], "B");
+    assert_eq!(defaulted[1][9], "2");
+
+    // A table scope naming a view or a missing table fails and names the object.
+    harness.exec("CREATE VIEW fk_view AS SELECT 1 AS x").await;
+    let message = error_of(&mut harness, "SHOW UNIQUE KEYS IN TABLE fk_view").await;
+    assert!(
+        message.contains("does not exist") && message.contains("fk_view"),
+        "{message}"
+    );
+    let message = error_of(&mut harness, "SHOW IMPORTED KEYS IN TABLE nosuch").await;
+    assert!(
+        message.contains("does not exist") && message.contains("nosuch"),
+        "{message}"
+    );
+}
+
+/// The five constraint views read the same sidecar as `SHOW … KEYS` and
+/// `DESCRIBE`: documented column sets, composite key ordering, FK rules, and a
+/// `UNIQUE` row set that agrees column for column with `SHOW UNIQUE KEYS`.
+#[tokio::test]
+async fn information_schema_constraint_views_agree_with_show_keys() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE TABLE ci_parent (a INT, b INT, CONSTRAINT ci_parent_pk PRIMARY KEY (a, b))")
+        .await;
+    harness
+        .exec(
+            "CREATE TABLE ci_child (id INT PRIMARY KEY, email VARCHAR UNIQUE, \
+             fa INT, fb INT, score INT CHECK (score > 0), \
+             CONSTRAINT ci_child_uq UNIQUE (email, id), \
+             CONSTRAINT ci_child_fk FOREIGN KEY (fa, fb) REFERENCES ci_parent (a, b) \
+             MATCH SIMPLE ON DELETE CASCADE ON UPDATE SET NULL)",
+        )
+        .await;
+
+    // Each view exposes its documented column set.
+    let expected_columns = [
+        (
+            "table_constraints",
+            vec![
+                "CONSTRAINT_CATALOG",
+                "CONSTRAINT_SCHEMA",
+                "CONSTRAINT_NAME",
+                "TABLE_CATALOG",
+                "TABLE_SCHEMA",
+                "TABLE_NAME",
+                "CONSTRAINT_TYPE",
+                "IS_DEFERRABLE",
+                "INITIALLY_DEFERRED",
+                "ENFORCED",
+                "COMMENT",
+                "CREATED",
+                "LAST_ALTERED",
+                "RELY",
+            ],
+        ),
+        (
+            "key_column_usage",
+            vec![
+                "CONSTRAINT_CATALOG",
+                "CONSTRAINT_SCHEMA",
+                "CONSTRAINT_NAME",
+                "TABLE_CATALOG",
+                "TABLE_SCHEMA",
+                "TABLE_NAME",
+                "COLUMN_NAME",
+                "ORDINAL_POSITION",
+                "POSITION_IN_UNIQUE_CONSTRAINT",
+            ],
+        ),
+        (
+            "constraint_column_usage",
+            vec![
+                "CONSTRAINT_CATALOG",
+                "CONSTRAINT_SCHEMA",
+                "CONSTRAINT_NAME",
+                "TABLE_CATALOG",
+                "TABLE_SCHEMA",
+                "TABLE_NAME",
+                "COLUMN_NAME",
+            ],
+        ),
+        (
+            "referential_constraints",
+            vec![
+                "CONSTRAINT_CATALOG",
+                "CONSTRAINT_SCHEMA",
+                "CONSTRAINT_NAME",
+                "UNIQUE_CONSTRAINT_CATALOG",
+                "UNIQUE_CONSTRAINT_SCHEMA",
+                "UNIQUE_CONSTRAINT_NAME",
+                "MATCH_OPTION",
+                "UPDATE_RULE",
+                "DELETE_RULE",
+                "COMMENT",
+                "CREATED",
+                "LAST_ALTERED",
+            ],
+        ),
+        (
+            "check_constraints",
+            vec![
+                "CONSTRAINT_CATALOG",
+                "CONSTRAINT_SCHEMA",
+                "CONSTRAINT_TABLE",
+                "CONSTRAINT_NAME",
+                "CHECK_CLAUSE",
+            ],
+        ),
+    ];
+    for (view, expected) in expected_columns {
+        let result = harness
+            .exec(&format!(
+                "SELECT * FROM information_schema.{view} WHERE 1 = 0"
+            ))
+            .await;
+        assert_eq!(column_names(&result), expected, "{view}");
+    }
+
+    // TABLE_CONSTRAINTS lists the key constraints (not CHECK) with the
+    // documented flags, and excludes the child's CHECK constraint.
+    let table_constraints = rows(
+        &harness
+            .exec(
+                "SELECT constraint_name, table_name, constraint_type, enforced, rely \
+                 FROM information_schema.table_constraints \
+                 WHERE table_name IN ('CI_PARENT', 'CI_CHILD') \
+                 ORDER BY table_name, constraint_type, constraint_name",
+            )
+            .await,
+    );
+    assert_eq!(
+        table_constraints,
+        vec![
+            vec!["CI_CHILD_FK", "CI_CHILD", "FOREIGN KEY", "NO", "NORELY"],
+            vec![
+                "SYS_CONSTRAINT_CI_CHILD_PRIMARY_KEY_1",
+                "CI_CHILD",
+                "PRIMARY KEY",
+                "NO",
+                "NORELY"
+            ],
+            vec!["CI_CHILD_UQ", "CI_CHILD", "UNIQUE", "NO", "NORELY"],
+            vec![
+                "SYS_CONSTRAINT_CI_CHILD_UNIQUE_2",
+                "CI_CHILD",
+                "UNIQUE",
+                "NO",
+                "NORELY"
+            ],
+            vec!["CI_PARENT_PK", "CI_PARENT", "PRIMARY KEY", "NO", "NORELY"],
+        ]
+    );
+
+    // KEY_COLUMN_USAGE agrees with `SHOW UNIQUE KEYS` for every unique key.
+    let shown_unique = rows(&harness.exec("SHOW UNIQUE KEYS IN TABLE ci_child").await);
+    let mut shown_unique: Vec<(String, String, String)> = shown_unique
+        .into_iter()
+        .map(|row| (row[7].clone(), row[4].clone(), row[5].clone()))
+        .collect();
+    shown_unique.sort();
+    let usage_unique = rows(
+        &harness
+            .exec(
+                "SELECT k.constraint_name, k.column_name, k.ordinal_position \
+                 FROM information_schema.key_column_usage k \
+                 JOIN information_schema.table_constraints t \
+                   ON k.constraint_name = t.constraint_name \
+                   AND k.table_name = t.table_name \
+                 WHERE k.table_name = 'CI_CHILD' AND t.constraint_type = 'UNIQUE' \
+                 ORDER BY k.constraint_name, k.ordinal_position",
+            )
+            .await,
+    );
+    let mut usage_unique: Vec<(String, String, String)> = usage_unique
+        .into_iter()
+        .map(|row| (row[0].clone(), row[1].clone(), row[2].clone()))
+        .collect();
+    usage_unique.sort();
+    assert_eq!(usage_unique, shown_unique);
+
+    // Composite ordering and the referenced-unique position: the FK pairs
+    // (FA, FB) with (A, B), and the parent's primary key has no such position.
+    assert_eq!(
+        rows(
+            &harness
+                .exec(
+                    "SELECT column_name, ordinal_position, position_in_unique_constraint \
+                     FROM information_schema.key_column_usage \
+                     WHERE constraint_name = 'CI_CHILD_FK' ORDER BY ordinal_position",
+                )
+                .await
+        ),
+        vec![vec!["FA", "1", "1"], vec!["FB", "2", "2"],]
+    );
+    assert_eq!(
+        rows(
+            &harness
+                .exec(
+                    "SELECT column_name, ordinal_position, position_in_unique_constraint \
+                     FROM information_schema.key_column_usage \
+                     WHERE constraint_name = 'CI_PARENT_PK' ORDER BY ordinal_position",
+                )
+                .await
+        ),
+        vec![vec!["A", "1", ""], vec!["B", "2", ""],]
+    );
+
+    // REFERENTIAL_CONSTRAINTS names the referenced key and carries the rules.
+    assert_eq!(
+        rows(
+            &harness
+                .exec(
+                    "SELECT constraint_name, unique_constraint_catalog, unique_constraint_schema, \
+                     unique_constraint_name, match_option, update_rule, delete_rule \
+                     FROM information_schema.referential_constraints \
+                     WHERE constraint_name = 'CI_CHILD_FK'",
+                )
+                .await
+        ),
+        vec![vec![
+            "CI_CHILD_FK",
+            "EMULATOR_DB",
+            "PUBLIC",
+            "CI_PARENT_PK",
+            "SIMPLE",
+            "SET NULL",
+            "CASCADE",
+        ]]
+    );
+
+    // CHECK_CONSTRAINTS carries the same clause `DESCRIBE` prints.
+    let described = rows(&harness.exec("DESCRIBE TABLE ci_child").await);
+    let described_check = described
+        .iter()
+        .find(|row| row[0] == "SCORE")
+        .map(|row| row[7].clone())
+        .expect("SCORE row");
+    let checks = rows(
+        &harness
+            .exec(
+                "SELECT constraint_table, check_clause FROM information_schema.check_constraints \
+                 WHERE constraint_table = 'CI_CHILD'",
+            )
+            .await,
+    );
+    assert_eq!(checks.len(), 1, "{checks:?}");
+    assert_eq!(checks[0][0], "CI_CHILD");
+    assert_eq!(checks[0][1], described_check);
+
+    // CONSTRAINT_COLUMN_USAGE covers every constraint kind, CHECK included.
+    assert!(
+        rows(
+            &harness
+                .exec(
+                    "SELECT constraint_name, table_name, column_name \
+                     FROM information_schema.constraint_column_usage \
+                     WHERE table_name = 'CI_CHILD' AND column_name = 'SCORE'",
+                )
+                .await
+        )
+        .iter()
+        .any(|row| row[0] == "SYS_CONSTRAINT_CI_CHILD_CHECK_3")
+    );
+}
+
 #[tokio::test]
 async fn alter_table_rename_and_swap_move_the_objects() {
     let mut harness = Harness::new().await;

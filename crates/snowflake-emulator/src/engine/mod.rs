@@ -280,16 +280,16 @@ pub(crate) struct StatementText {
     /// The placeholder statement in the parallel `statements` slot is skipped by
     /// the statement pipeline; `run_piece` executes this piece directly.
     sequence: Option<sequence::SequencePiece>,
-    /// `SHOW PRIMARY KEYS` parsed from the text, with the placeholder
+    /// `SHOW … KEYS` parsed from the text, with the placeholder
     /// statement handled the same way as [`Self::sequence`].
-    show_primary_keys: Option<show_keys::ParsedShowPrimaryKeys>,
+    show_keys: Option<show_keys::ParsedShowKeys>,
 }
 
 impl StatementText {
     /// Whether this slot is executed from its carried state rather than its
     /// placeholder statement.
     fn is_text_command(&self) -> bool {
-        self.sequence.is_some() || self.show_primary_keys.is_some()
+        self.sequence.is_some() || self.show_keys.is_some()
     }
 }
 
@@ -636,15 +636,15 @@ impl Engine {
                 piece_ranges.push((start, statements.len(), None));
                 continue;
             }
-            // `SHOW PRIMARY KEYS` has no AST node and its `IN` scope names a
-            // table or namespace, which a `ShowVariable` placeholder cannot carry,
-            // so the whole clause is read from the text.
-            if let Some(parsed) = show_keys::parse_show_primary_keys(piece)? {
+            // `SHOW … KEYS` has no AST node and its `IN` scope names a table or
+            // namespace, which a `ShowVariable` placeholder cannot carry, so the
+            // whole clause is read from the text.
+            if let Some(parsed) = show_keys::parse_show_keys(piece)? {
                 statements.push(Statement::ShowVariable {
-                    variable: vec![Ident::new("PRIMARY"), Ident::new("KEYS")],
+                    variable: vec![Ident::new("KEYS")],
                 });
                 texts.push(StatementText {
-                    show_primary_keys: Some(parsed),
+                    show_keys: Some(parsed),
                     ..Default::default()
                 });
                 piece_ranges.push((start, statements.len(), None));
@@ -770,7 +770,7 @@ impl Engine {
                         None
                     },
                     sequence: None,
-                    show_primary_keys: None,
+                    show_keys: None,
                 });
                 statements.push(statement);
             }
@@ -1057,11 +1057,11 @@ impl Engine {
                 results.push(result);
                 continue;
             }
-            if let Some(parsed) = &text.show_primary_keys {
+            if let Some(parsed) = &text.show_keys {
                 let result = if request.describe_only {
                     QueryResult::empty(Uuid::new_v4().to_string(), StatementKind::Show)
                 } else {
-                    self.show_primary_keys(session, parsed).await?
+                    self.show_keys(session, parsed).await?
                 };
                 results.push(result);
                 continue;
