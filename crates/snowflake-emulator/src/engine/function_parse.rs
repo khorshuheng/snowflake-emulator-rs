@@ -39,6 +39,7 @@ const CLAUSE_KEYWORDS: &[&str] = &[
     "CALLED",
     "COMMENT",
     "COPY",
+    "EXECUTE",
     "EXTERNAL_ACCESS_INTEGRATIONS",
     "HANDLER",
     "IMMUTABLE",
@@ -635,7 +636,7 @@ fn handler_language_error(language: &str) -> EmulatorError {
 }
 
 /// Parse a data type written in Snowflake's spelling into the emulator's type.
-fn parse_type(text: &str) -> Result<SnowflakeType, EmulatorError> {
+pub(crate) fn parse_type(text: &str) -> Result<SnowflakeType, EmulatorError> {
     let text = text.trim();
     if text.is_empty() {
         return Err(EmulatorError::Sql(
@@ -657,7 +658,7 @@ fn parse_type(text: &str) -> Result<SnowflakeType, EmulatorError> {
 }
 
 /// Split an argument definition at its top-level `DEFAULT`.
-fn split_default(item: &str) -> (&str, Option<String>) {
+pub(crate) fn split_default(item: &str) -> (&str, Option<String>) {
     let characters: Vec<char> = item.chars().collect();
     let mut depth = 0usize;
     let mut index = 0usize;
@@ -990,7 +991,7 @@ impl<'a> Scanner<'a> {
     }
 
     /// Everything up to the next clause keyword at depth zero.
-    fn take_before_clause(&mut self) -> String {
+    pub(crate) fn take_before_clause(&mut self) -> String {
         let start = self.index;
         let mut depth = 0usize;
         let mut quote: Option<char> = None;
@@ -1033,7 +1034,7 @@ impl<'a> Scanner<'a> {
 
     /// A `'…'` literal (doubled quotes unescaped) or a `$$…$$` / `$tag$…$tag$`
     /// block (kept verbatim).
-    fn take_string(&mut self) -> Result<String, EmulatorError> {
+    pub(crate) fn take_string(&mut self) -> Result<String, EmulatorError> {
         self.skip_whitespace();
         match self.characters.get(self.index) {
             Some('\'') => self.take_single_quoted(),

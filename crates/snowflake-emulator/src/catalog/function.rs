@@ -232,7 +232,7 @@ pub fn parse_type_text_public(data_type: &str) -> Option<SnowflakeType> {
 }
 
 /// The constraint-free form of a declared type, from its rendered text.
-fn signature_type(data_type: &str) -> String {
+pub(crate) fn signature_type(data_type: &str) -> String {
     match parse_type_text(data_type) {
         Some(parsed) => parsed.signature_type(),
         None => data_type.to_uppercase(),

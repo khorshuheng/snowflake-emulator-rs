@@ -20,7 +20,7 @@ use datafusion::catalog::{CatalogProvider, CatalogProviderList, SchemaProvider};
 use datafusion::common::{DataFusionError, Result as DfResult};
 use datafusion::datasource::TableProvider;
 
-use crate::catalog::FunctionDefinition;
+use crate::catalog::{FunctionDefinition, ProcedureDefinition};
 use crate::error::EmulatorError;
 use crate::model::types::DeclaredColumn;
 
@@ -41,6 +41,9 @@ pub struct TempStore {
     /// storage root, gone when the session ends, and dropped with the namespace
     /// it was created in.
     functions: RwLock<HashMap<String, HashMap<String, FunctionDefinition>>>,
+    /// `TEMP PROCEDURE` definitions: `"<db>.<schema>"` -> signature ->
+    /// definition, session-scoped like temporary functions.
+    procedures: RwLock<HashMap<String, HashMap<String, ProcedureDefinition>>>,
     /// Number of requests currently using this namespace. Namespace drops skip
     /// active sessions instead of deleting files under a running scan.
     active: Arc<AtomicUsize>,
@@ -52,6 +55,7 @@ impl TempStore {
             root,
             databases: RwLock::new(HashMap::new()),
             functions: RwLock::new(HashMap::new()),
+            procedures: RwLock::new(HashMap::new()),
             active: Arc::new(AtomicUsize::new(0)),
         }
     }
@@ -423,12 +427,123 @@ impl TempStore {
         Ok(true)
     }
 
+    // -- temporary procedures ------------------------------------------------
+
+    pub fn define_procedure(
+        &self,
+        database: &str,
+        schema: &str,
+        definition: ProcedureDefinition,
+        replace: bool,
+    ) -> Result<bool, EmulatorError> {
+        self.ensure_schema(database, schema)?;
+        let key = function_schema_key(database, schema);
+        let signature = definition.signature_key();
+        let mut procedures = self.procedures.write().map_err(|_| {
+            EmulatorError::Sql("the temporary procedure namespace is poisoned".to_string())
+        })?;
+        let schema_procedures = procedures.entry(key).or_default();
+        if !replace && schema_procedures.contains_key(&signature) {
+            return Ok(false);
+        }
+        schema_procedures.insert(signature, definition);
+        Ok(true)
+    }
+
+    pub fn procedure_definition(
+        &self,
+        database: &str,
+        schema: &str,
+        signature: &str,
+    ) -> Option<ProcedureDefinition> {
+        let procedures = self.procedures.read().ok()?;
+        procedures
+            .get(&function_schema_key(database, schema))
+            .and_then(|items| items.get(signature))
+            .cloned()
+    }
+
+    pub fn procedure_definitions(&self, database: &str, schema: &str) -> Vec<ProcedureDefinition> {
+        let Ok(procedures) = self.procedures.read() else {
+            return Vec::new();
+        };
+        let mut definitions = procedures
+            .get(&function_schema_key(database, schema))
+            .map(|items| items.values().cloned().collect::<Vec<_>>())
+            .unwrap_or_default();
+        definitions.sort_by_key(ProcedureDefinition::call_signature);
+        definitions
+    }
+
+    pub fn drop_procedure(&self, database: &str, schema: &str, signature: &str) -> bool {
+        let Ok(mut procedures) = self.procedures.write() else {
+            return false;
+        };
+        procedures
+            .get_mut(&function_schema_key(database, schema))
+            .and_then(|items| items.remove(signature))
+            .is_some()
+    }
+
+    pub fn update_procedure(
+        &self,
+        database: &str,
+        schema: &str,
+        signature: &str,
+        change: impl FnOnce(&mut ProcedureDefinition),
+    ) -> bool {
+        let Ok(mut procedures) = self.procedures.write() else {
+            return false;
+        };
+        let Some(definition) = procedures
+            .get_mut(&function_schema_key(database, schema))
+            .and_then(|items| items.get_mut(signature))
+        else {
+            return false;
+        };
+        change(definition);
+        definition.touch();
+        true
+    }
+
+    pub fn rename_procedure(
+        &self,
+        database: &str,
+        schema: &str,
+        signature: &str,
+        new_name: &str,
+    ) -> Result<bool, EmulatorError> {
+        let mut procedures = self.procedures.write().map_err(|_| {
+            EmulatorError::Sql("the temporary procedure namespace is poisoned".to_string())
+        })?;
+        let Some(schema_procedures) =
+            procedures.get_mut(&function_schema_key(database, schema))
+        else {
+            return Ok(false);
+        };
+        let Some(mut moved) = schema_procedures.remove(signature) else {
+            return Ok(false);
+        };
+        moved.name = new_name.to_string();
+        moved.touch();
+        let destination_signature = moved.signature_key();
+        if schema_procedures.contains_key(&destination_signature) {
+            schema_procedures.insert(signature.to_string(), moved);
+            return Err(EmulatorError::ObjectExists(new_name.to_string()));
+        }
+        schema_procedures.insert(destination_signature, moved);
+        Ok(true)
+    }
+
     /// Remove the temporary tables of one schema, used by `DROP SCHEMA`.
     pub fn drop_schema(&self, database: &str, schema: &str) -> Result<(), EmulatorError> {
         super::validate_path_identifier("database", database)?;
         super::validate_path_identifier("schema", schema)?;
         if let Ok(mut functions) = self.functions.write() {
             functions.remove(&function_schema_key(database, schema));
+        }
+        if let Ok(mut procedures) = self.procedures.write() {
+            procedures.remove(&function_schema_key(database, schema));
         }
         let database_key = normalize(database);
         let schema_key = normalize(schema);
@@ -448,6 +563,9 @@ impl TempStore {
         let prefix = format!("{}.", normalize(database));
         if let Ok(mut functions) = self.functions.write() {
             functions.retain(|key, _| !key.starts_with(&prefix));
+        }
+        if let Ok(mut procedures) = self.procedures.write() {
+            procedures.retain(|key, _| !key.starts_with(&prefix));
         }
         let database_key = normalize(database);
         if let Ok(mut databases) = self.databases.write() {
@@ -470,6 +588,9 @@ impl TempStore {
         }
         if let Ok(mut functions) = self.functions.write() {
             functions.clear();
+        }
+        if let Ok(mut procedures) = self.procedures.write() {
+            procedures.clear();
         }
     }
 

@@ -68,6 +68,7 @@ mod json_rewrite;
 mod json_udf;
 mod lambda;
 mod lock;
+mod procedure_parse;
 mod row_source;
 mod sql_text;
 mod stmt_alter_table;
@@ -75,6 +76,7 @@ mod stmt_columns;
 mod stmt_function;
 mod stmt_insert;
 mod stmt_namespace;
+mod stmt_procedure;
 mod stmt_query;
 mod stmt_show;
 mod stmt_table;
@@ -189,6 +191,7 @@ use self::stmt_alter_table::check_default_and_identity;
 use self::stmt_alter_table::table_comment;
 use self::stmt_columns::{reject_duplicate_names, require_named_output};
 use self::stmt_function::function_kind;
+use self::stmt_procedure::procedure_kind;
 use self::stmt_insert::signed_integer_literal;
 use self::stmt_show::SHOW_LIKE_MARKER;
 use self::stmt_show::keeps_name;
@@ -496,6 +499,19 @@ impl Engine {
             }
             return self
                 .execute_function_command(session, command, request.sql)
+                .await;
+        }
+        // `CREATE`/`DROP`/`SHOW`/`DESCRIBE PROCEDURE` have no `sqlparser`
+        // grammar for the Snowflake dialect either.
+        if let Some(command) = procedure_parse::classify(request.sql) {
+            if request.describe_only {
+                return Ok(QueryResult::empty(
+                    Uuid::new_v4().to_string(),
+                    stmt_procedure::procedure_kind(command),
+                ));
+            }
+            return self
+                .execute_procedure_command(session, command, request.sql)
                 .await;
         }
         // `CREATE`/`DROP`/`SHOW FILE FORMATS` have no `sqlparser` grammar either.
