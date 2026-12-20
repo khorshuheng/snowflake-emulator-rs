@@ -247,8 +247,14 @@ Not implemented yet:
   second object is stored under a key derived from its spelling. A **schema** or
   **database** still holds one object per folded name, so two namespaces
   differing only by case cannot coexist
-- Correlated user-defined table functions (`JOIN TABLE(f(t.col))`), stored
-  procedures, `CALL`, tasks and pipes
+- Correlated user-defined table functions (`JOIN TABLE(f(t.col))`), tasks and
+  pipes
+- Stored procedures beyond the SQL subset: Snowflake Scripting (`BEGIN … END`
+  blocks, variables, loops, cursors, RESULTSETs, exceptions), `RETURNS TABLE`,
+  OUT parameters, `ALTER PROCEDURE`, `COMMENT ON PROCEDURE`, and non-SQL
+  languages (Java, Python, JavaScript, Scala). The supported subset —
+  `CREATE`/`DROP`/`SHOW`/`DESCRIBE PROCEDURE` and `CALL` with single-statement
+  SQL bodies — is documented in [docs/stored-procedures.md](docs/stored-procedures.md)
 - `SESSION_CONTEXT`/`SYS_CONTEXT`, `SETVARIABLE`/`SET_SESSION_CONTEXT`, schema
   variables (`SET <schema>.<name> = …`), and session variables of a type the
   emulator has no literal form for (`ARRAY`, `OBJECT`, `GEOGRAPHY`,
