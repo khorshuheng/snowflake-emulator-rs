@@ -521,7 +521,27 @@ impl InformationSchemaTable {
                         if constraint.kind == crate::catalog::ConstraintKind::Check {
                             continue;
                         }
+                        // `POSITION_IN_UNIQUE_CONSTRAINT` is the referenced
+                        // column's position in the key the reference matched,
+                        // so a foreign key resolves its target once per
+                        // constraint rather than per column.
+                        let target =
+                            if constraint.kind == crate::catalog::ConstraintKind::ForeignKey {
+                                resolve_foreign_key_target(
+                                    self,
+                                    snapshot,
+                                    &table.database_key,
+                                    &table.schema_key,
+                                    constraint,
+                                )
+                                .await
+                            } else {
+                                None
+                            };
                         for (position, key) in constraint.columns.iter().enumerate() {
+                            let in_unique = target
+                                .as_ref()
+                                .and_then(|target| target.position_in_unique_constraint(position));
                             rows.push(vec![
                                 Value::from(table.database_display.clone()),
                                 Value::from(table.schema_display.clone()),
@@ -534,11 +554,7 @@ impl InformationSchemaTable {
                                     key,
                                 )),
                                 Value::from((position + 1) as i64),
-                                if constraint.kind == crate::catalog::ConstraintKind::ForeignKey {
-                                    Value::from((position + 1) as i64)
-                                } else {
-                                    Value::Null
-                                },
+                                in_unique.map_or(Value::Null, Value::from),
                             ]);
                         }
                     }
@@ -563,11 +579,13 @@ impl InformationSchemaTable {
                             continue;
                         }
                         let target = resolve_foreign_key_target(
+                            self,
                             snapshot,
                             &table.database_key,
                             &table.schema_key,
                             constraint,
-                        );
+                        )
+                        .await;
                         rows.push(vec![
                             Value::from(table.database_display.clone()),
                             Value::from(table.schema_display.clone()),
@@ -648,7 +666,7 @@ impl InformationSchemaTable {
                         database_display: database.display.clone(),
                         schema_display: schema.display.clone(),
                         table_key: table.name.clone(),
-                        table_display: crate::model::types::snowflake_name(&table.name),
+                        table_display: table.properties.display(&table.name),
                         columns: table.columns.clone(),
                         properties: table.properties.clone(),
                         created_micros: stats.as_ref().and_then(|s| s.created_micros),
@@ -914,9 +932,12 @@ impl InformationSchemaTable {
                 let temp_tables = self.session_temp_tables(&database.name, &schema.name).await;
                 for table in &temp_tables {
                     let stats = self.stats(&table.path).await;
+                    // The row keeps the spelling and properties the table was
+                    // created with — `table_row` reports the recorded display
+                    // name — and only the kind is forced to temporary.
                     let properties = crate::catalog::TableProperties {
                         kind: TableKind::Temporary,
-                        ..Default::default()
+                        ..table.properties.clone()
                     };
                     rows.push(table_row(database, schema, &table.name, &properties, stats));
                 }
@@ -1644,18 +1665,44 @@ struct ConstraintTableEntry {
 }
 
 /// The referenced side of a foreign key, resolved against the catalog
-/// snapshot.
+/// snapshot and the querying session's temporary tables.
 struct SnapshotForeignKeyTarget {
     database_name: String,
     schema_name: String,
     constraint_name: Option<String>,
+    /// The referenced columns (storage keys) after the primary-key fallback,
+    /// paired positionally with the foreign key's own columns.
+    referred_columns: Vec<String>,
+    /// The columns of the primary or unique key the reference matched, when
+    /// it matched one exactly and in declaration order; empty when it matched
+    /// none.
+    key_columns: Vec<String>,
+}
+
+impl SnapshotForeignKeyTarget {
+    /// The 1-based position of the column the foreign key's `position`-th
+    /// column references within the matched key — the SQL-standard
+    /// `POSITION_IN_UNIQUE_CONSTRAINT` — or `None` when the reference matched
+    /// no key.
+    fn position_in_unique_constraint(&self, position: usize) -> Option<i64> {
+        let referred = self.referred_columns.get(position)?;
+        self.key_columns
+            .iter()
+            .position(|key| key == referred)
+            .map(|index| index as i64 + 1)
+    }
 }
 
 /// Resolve the table and key a foreign key references using the snapshot the
-/// information-schema scan already holds. The rules mirror the `SHOW … KEYS`
-/// resolution: an unqualified name is in the referencing table's schema, and a
-/// missing target keeps its written name with no constraint name.
-fn resolve_foreign_key_target(
+/// information-schema scan already holds and the session's temporary tables.
+/// The rules mirror the `SHOW … KEYS` resolution: an unqualified name is in
+/// the referencing table's schema, a temporary table shadows a permanent one
+/// of the same name, and a missing target keeps its written name with no
+/// constraint name. A key is named only when the reference covers the foreign
+/// key's columns one for one and matches a primary or unique key exactly and
+/// in declaration order.
+async fn resolve_foreign_key_target(
+    info: &InformationSchemaTable,
     snapshot: &CatalogSnapshot,
     referencing_database: &str,
     referencing_schema: &str,
@@ -1707,27 +1754,57 @@ fn resolve_foreign_key_target(
     let schema_name = schema
         .map(|schema| schema.display.clone())
         .unwrap_or_else(|| crate::model::types::snowflake_name(&schema_key));
-    let Some(table) = schema.and_then(|schema| {
-        schema
-            .tables
-            .iter()
-            .find(|table| table.properties.display(&table.name) == written_table_display)
-            .or_else(|| {
-                schema.tables.iter().find(|table| {
-                    table
-                        .properties
-                        .display(&table.name)
-                        .eq_ignore_ascii_case(&written_table_display)
-                })
+    // A temporary table of the querying session shadows a permanent one of
+    // the same name, as it does on the referencing side and in `SHOW … KEYS`.
+    let temp_tables = info.session_temp_tables(&database_key, &schema_key).await;
+    let temp = temp_tables
+        .iter()
+        .find(|table| table.properties.display(&table.name) == written_table_display)
+        .or_else(|| {
+            temp_tables.iter().find(|table| {
+                table
+                    .properties
+                    .display(&table.name)
+                    .eq_ignore_ascii_case(&written_table_display)
             })
-    }) else {
-        return Some(SnapshotForeignKeyTarget {
-            database_name,
-            schema_name,
-            constraint_name: None,
         });
+    let (columns, properties, table_key) = match temp {
+        Some(table) => (
+            table.columns.clone(),
+            table.properties.clone(),
+            table.name.clone(),
+        ),
+        None => {
+            let Some(table) = schema.and_then(|schema| {
+                schema
+                    .tables
+                    .iter()
+                    .find(|table| table.properties.display(&table.name) == written_table_display)
+                    .or_else(|| {
+                        schema.tables.iter().find(|table| {
+                            table
+                                .properties
+                                .display(&table.name)
+                                .eq_ignore_ascii_case(&written_table_display)
+                        })
+                    })
+            }) else {
+                return Some(SnapshotForeignKeyTarget {
+                    database_name,
+                    schema_name,
+                    constraint_name: None,
+                    referred_columns: Vec::new(),
+                    key_columns: Vec::new(),
+                });
+            };
+            (
+                table.columns.clone(),
+                table.properties.clone(),
+                table.name.clone(),
+            )
+        }
     };
-    let constraints = table.properties.effective_constraints(&table.columns);
+    let constraints = properties.effective_constraints(&columns);
     let mut referred_keys = reference.column_keys();
     if referred_keys.is_empty()
         && let Some(primary) = constraints
@@ -1736,20 +1813,27 @@ fn resolve_foreign_key_target(
     {
         referred_keys = primary.columns.clone();
     }
-    let constraint_name = constraints
-        .iter()
-        .enumerate()
-        .find(|(_, candidate)| {
-            matches!(
+    let mut constraint_name = None;
+    let mut key_columns = Vec::new();
+    if !referred_keys.is_empty() && referred_keys.len() == constraint.columns.len() {
+        for (index, candidate) in constraints.iter().enumerate() {
+            if matches!(
                 candidate.kind,
                 crate::catalog::ConstraintKind::PrimaryKey | crate::catalog::ConstraintKind::Unique
             ) && candidate.columns == referred_keys
-        })
-        .map(|(index, candidate)| candidate.resolved_name(&table.name, index));
+            {
+                constraint_name = Some(candidate.resolved_name(&table_key, index));
+                key_columns = candidate.columns.clone();
+                break;
+            }
+        }
+    }
     Some(SnapshotForeignKeyTarget {
         database_name,
         schema_name,
         constraint_name,
+        referred_columns: referred_keys,
+        key_columns,
     })
 }
 

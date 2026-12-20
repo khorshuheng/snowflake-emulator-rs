@@ -3,6 +3,7 @@
 use super::stmt_alter_table::added_column_needs_rewrite;
 use super::stmt_alter_table::added_column_projection;
 use super::stmt_alter_table::apply_constraint_flags;
+use super::stmt_alter_table::check_foreign_key_arity;
 use super::stmt_alter_table::column_constraint_definitions;
 use super::stmt_alter_table::column_expr_ident;
 use super::stmt_alter_table::expr_column_keys;
@@ -919,6 +920,7 @@ fn collect_constraints(
                 ));
             }
             TableConstraint::ForeignKey(foreign) => {
+                check_foreign_key_arity(foreign.columns.len(), foreign)?;
                 let (update_rule, delete_rule, match_option) = foreign_key_rules(foreign);
                 constraints.push(ConstraintDefinition {
                     name: name(&foreign.name),
