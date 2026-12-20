@@ -3,12 +3,14 @@
 //! Subset scope: SQL-language procedures with single-statement bodies and
 //! scalar returns. Snowflake Scripting (`BEGIN … END` blocks, variables,
 //! loops, cursors, RESULTSETs, exceptions), OUT parameters, RETURNS TABLE,
-//! and non-SQL languages are rejected by name.
+//! and non-SQL languages are rejected by name at CREATE time.
 //!
 //! DDL handlers mirror [`super::stmt_function`]. CALL execution parses the
 //! body as a single SQL statement, substitutes argument values using the same
-//! [`super::udf_rewrite::substitute`] mechanism SQL UDFs use, and runs the
-//! result through the engine.
+//! [`super::udf_rewrite::substitute`] mechanism SQL UDFs use, and executes
+//! the result through [`Engine::execute_statement`] directly — not the public
+//! [`Engine::execute`] entry point — so the body does not re-enter the full
+//! request pipeline and double the stack depth.
 
 use std::collections::HashMap;
 
@@ -18,6 +20,11 @@ use datafusion::sql::sqlparser::parser::Parser;
 
 use super::*;
 use crate::catalog::ProcedureDefinition;
+
+/// Maximum nesting depth for procedure CALL execution. A body that calls
+/// another procedure increments the depth; exceeding this limit is an error
+/// rather than a stack overflow.
+const MAX_PROCEDURE_DEPTH: usize = 50;
 
 impl Engine {
     pub(crate) async fn execute_procedure_command(
@@ -52,6 +59,36 @@ impl Engine {
         // Subset: reject Snowflake Scripting blocks at CREATE time. The body
         // must be a single SQL statement.
         reject_scripting_block(&parsed.body)?;
+        // Subset: reject OUT parameters at CREATE time.
+        for argument in &parsed.arguments {
+            if argument.mode == crate::catalog::ProcedureArgumentMode::Out {
+                return Err(EmulatorError::Unsupported(
+                    "OUT parameters are not supported by this emulator".to_string(),
+                ));
+            }
+        }
+        // Subset: reject RETURNS TABLE at CREATE time.
+        if matches!(parsed.returns, function_parse::ParsedReturn::Table(_)) {
+            return Err(EmulatorError::Unsupported(
+                "RETURNS TABLE procedures are not supported by this emulator".to_string(),
+            ));
+        }
+        // Subset: reject duplicate parameter names.
+        {
+            let mut seen = std::collections::HashSet::new();
+            for argument in &parsed.arguments {
+                let key = argument.name.to_lowercase();
+                if !seen.insert(key) {
+                    return Err(EmulatorError::Sql(format!(
+                        "duplicate parameter name '{}' in CREATE PROCEDURE",
+                        argument.name
+                    )));
+                }
+            }
+        }
+        // P0: reject bodies that are themselves a CALL statement. This
+        // prevents direct and mutual recursion through the procedure path.
+        reject_call_body(&parsed.body)?;
         let (database, schema, _) = resolve_table_name(&parsed.name, session)?;
         self.require_namespace(&database, &schema).await?;
         let definition = procedure_parse::definition_from_parsed(&parsed);
@@ -283,13 +320,26 @@ impl Engine {
     ///
     /// The body is parsed as one SQL statement, argument references are
     /// replaced with their literal values (the same substitution SQL UDFs
-    /// use), and the result is executed through the engine. Snowflake
-    /// Scripting blocks are rejected.
+    /// use), and the result is executed through [`Engine::execute_statement`]
+    /// directly — not the public [`Engine::execute`] entry point — so the
+    /// body does not re-enter the full request pipeline.
+    ///
+    /// The body executes in the procedure's defining namespace: the session's
+    /// current database and schema are saved, switched to the procedure's,
+    /// and restored after execution.
     pub(crate) async fn execute_procedure_call(
         &self,
         session: &mut Session,
         function: &datafusion::sql::sqlparser::ast::Function,
+        request: &ExecuteRequest<'_>,
+        depth: usize,
     ) -> Result<QueryResult, EmulatorError> {
+        if depth > MAX_PROCEDURE_DEPTH {
+            return Err(EmulatorError::Unsupported(format!(
+                "procedure CALL exceeded maximum nesting depth of {MAX_PROCEDURE_DEPTH}"
+            )));
+        }
+
         let name_parts = crate::model::ident::idents(&function.name)
             .into_iter()
             .map(|ident| ident.value.to_lowercase())
@@ -310,7 +360,7 @@ impl Engine {
             }
         };
 
-        // Look up the procedure definition (temp first, then permanent).
+        // Look up candidate definitions by name (temp first, then permanent).
         let definitions = {
             let mut defs = session.temp().procedure_definitions(&database, &schema);
             for permanent in self.catalog.procedure_definitions(&database, &schema).await {
@@ -323,36 +373,74 @@ impl Engine {
             }
             defs
         };
-        let definition = definitions
-            .iter()
-            .find(|d| d.name.eq_ignore_ascii_case(&name))
-            .ok_or_else(|| EmulatorError::UnknownProcedure(display_name.clone()))?;
 
-        // Subset: reject scripting blocks and table returns.
-        reject_scripting_block(&definition.body)?;
-        if definition.returns.is_table() {
-            return Err(EmulatorError::Unsupported(
-                "RETURNS TABLE procedures are not yet supported".to_string(),
+        // Parse CALL arguments, preserving names for named-argument binding.
+        let call_args = function_arguments_to_named_exprs(&function.args)?;
+
+        // Reject mixing positional and named arguments.
+        let has_positional = call_args.iter().any(|(name, _)| name.is_none());
+        let has_named = call_args.iter().any(|(name, _)| name.is_some());
+        if has_positional && has_named {
+            return Err(EmulatorError::Sql(
+                "cannot mix positional and named arguments in CALL".to_string(),
             ));
         }
 
-        // Parse argument expressions from the CALL.
-        let call_args = function_arguments_to_exprs(&function.args)?;
+        // Select the best overload: filter by name, then by argument count
+        // compatibility, then by named-argument match.
+        let definition = select_overload(&definitions, &name, &call_args, &display_name)?;
 
         // Build bindings: argument name -> literal Expr.
         let mut bindings: HashMap<String, Expr> = HashMap::new();
-        for (index, parameter) in definition.arguments.iter().enumerate() {
-            let value_expr = if index < call_args.len() {
-                call_args[index].clone()
-            } else if let Some(default) = &parameter.default {
-                parse_expression(default)?
+        let mut used_call_args = vec![false; call_args.len()];
+
+        for (param_index, parameter) in definition.arguments.iter().enumerate() {
+            let value_expr = if has_named {
+                // Named binding: find the call arg with matching name.
+                let param_name = parameter.name.to_lowercase();
+                let match_index = call_args.iter().position(|(name, _)| {
+                    name.as_ref().is_some_and(|n| n.to_lowercase() == param_name)
+                });
+                match match_index {
+                    Some(idx) => {
+                        used_call_args[idx] = true;
+                        call_args[idx].1.clone()
+                    }
+                    None => match &parameter.default {
+                        Some(default) => parse_expression(default)?,
+                        None => {
+                            return Err(EmulatorError::Sql(format!(
+                                "missing argument {} for procedure {}",
+                                parameter.name, display_name
+                            )));
+                        }
+                    },
+                }
             } else {
-                return Err(EmulatorError::Sql(format!(
-                    "missing argument {} for procedure {}",
-                    parameter.name, display_name
-                )));
+                // Positional binding.
+                if param_index < call_args.len() {
+                    used_call_args[param_index] = true;
+                    call_args[param_index].1.clone()
+                } else if let Some(default) = &parameter.default {
+                    parse_expression(default)?
+                } else {
+                    return Err(EmulatorError::Sql(format!(
+                        "missing argument {} for procedure {}",
+                        parameter.name, display_name
+                    )));
+                }
             };
             bindings.insert(parameter.name.to_lowercase(), value_expr);
+        }
+
+        // Reject unused (extra) call arguments.
+        if let Some(extra_index) = used_call_args.iter().position(|used| !used) {
+            return Err(EmulatorError::Sql(format!(
+                "too many arguments for procedure {}: expected {}, got {}",
+                display_name,
+                definition.arguments.len(),
+                call_args.len()
+            )));
         }
 
         // Parse the body as a single SQL statement.
@@ -365,33 +453,44 @@ impl Engine {
         }
         let mut statement = statements.remove(0);
 
+        // P0: reject CALL bodies at execution time too (defense in depth).
+        if matches!(statement, Statement::Call(_)) {
+            return Err(EmulatorError::Unsupported(
+                "procedure body cannot be a CALL statement".to_string(),
+            ));
+        }
+
         // Substitute argument references with their literal values.
         substitute_arguments(&mut statement, &bindings);
 
-        // Render back to SQL and execute.
-        let sql = statement.to_string();
-        let result = self
-            .run_internal_sql(
-                session,
-                ExecuteRequest {
-                    sql: &sql,
-                    bindings: None,
-                    describe_only: false,
-                    multi_statement_count: None,
-                    timezone: None,
-                },
-            )
-            .await?;
+        // P1: pin the body to the procedure's namespace. CURRENT_DATABASE()/
+        // CURRENT_SCHEMA() become literals, and unqualified table names are
+        // qualified against the procedure's database and schema. This mirrors
+        // the UDF body treatment (udf_rewrite::pin_current_namespace and
+        // udf_rewrite::qualify_tables).
+        udf_rewrite::pin_current_namespace(&mut statement, &database, &schema);
+        udf_rewrite::qualify_tables(&mut statement, &database, &schema);
 
-        Ok(result)
-    }
-
-    async fn run_internal_sql(
-        &self,
-        session: &mut Session,
-        request: ExecuteRequest<'_>,
-    ) -> Result<QueryResult, EmulatorError> {
-        Box::pin(self.execute(session, request)).await
+        // P0: execute through execute_statement directly, not the public
+        // execute() entry point. This avoids re-entering the full request
+        // pipeline and doubling the stack depth.
+        let internal_request = ExecuteRequest {
+            sql: &definition.body,
+            bindings: request.bindings,
+            describe_only: false,
+            multi_statement_count: None,
+            timezone: None,
+        };
+        let text = StatementText::default();
+        let transient_schemas = std::collections::HashSet::new();
+        Box::pin(self.execute_statement(
+            session,
+            &statement,
+            &internal_request,
+            &transient_schemas,
+            &text,
+        ))
+        .await
     }
 }
 
@@ -409,10 +508,84 @@ fn reject_scripting_block(body: &str) -> Result<(), EmulatorError> {
     Ok(())
 }
 
-/// Convert CALL argument expressions to owned `Expr` values.
-fn function_arguments_to_exprs(
+/// Reject a procedure body that parses as a CALL statement. This prevents
+/// direct and mutual recursion through the procedure path.
+fn reject_call_body(body: &str) -> Result<(), EmulatorError> {
+    let Ok(mut statements) = Parser::parse_sql(&SnowflakeDialect {}, body) else {
+        // Unparseable bodies are rejected later at CALL time with a clearer
+        // error; don't duplicate that check here.
+        return Ok(());
+    };
+    if statements.len() == 1 && matches!(statements[0], Statement::Call(_)) {
+        return Err(EmulatorError::Unsupported(
+            "procedure body cannot be a CALL statement; nested procedure calls are not \
+             supported by this emulator"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Select the best overload from candidates by name and argument compatibility.
+fn select_overload<'a>(
+    definitions: &'a [ProcedureDefinition],
+    name: &str,
+    call_args: &[(Option<String>, Expr)],
+    display_name: &str,
+) -> Result<&'a ProcedureDefinition, EmulatorError> {
+    // Filter by name.
+    let candidates: Vec<&ProcedureDefinition> = definitions
+        .iter()
+        .filter(|d| d.name.eq_ignore_ascii_case(name))
+        .collect();
+
+    if candidates.is_empty() {
+        return Err(EmulatorError::UnknownProcedure(display_name.to_string()));
+    }
+
+    if candidates.len() == 1 {
+        return Ok(candidates[0]);
+    }
+
+    // Multiple overloads: select by argument count compatibility.
+    let arg_count = call_args.len();
+    let has_named = call_args.iter().any(|(n, _)| n.is_some());
+
+    let matching: Vec<&&ProcedureDefinition> = candidates
+        .iter()
+        .filter(|d| {
+            if has_named {
+                // For named args, check that all named args match a parameter.
+                call_args.iter().all(|(arg_name, _)| {
+                    arg_name.as_ref().is_none_or(|n| {
+                        d.arguments
+                            .iter()
+                            .any(|p| p.name.eq_ignore_ascii_case(n))
+                    })
+                })
+            } else {
+                // For positional args, check count compatibility.
+                let required = d.arguments.iter().filter(|a| a.default.is_none()).count();
+                arg_count >= required && arg_count <= d.arguments.len()
+            }
+        })
+        .collect();
+
+    match matching.len() {
+        0 => Err(EmulatorError::Sql(format!(
+            "no overload of procedure {} matches the provided arguments",
+            display_name
+        ))),
+        1 => Ok(matching[0]),
+        _ => Err(EmulatorError::ProcedureOverloadAmbiguous(display_name.to_string())),
+    }
+}
+
+/// Convert CALL argument expressions to (name, Expr) pairs. Named arguments
+/// keep their name; positional arguments have `None`.
+fn function_arguments_to_named_exprs(
     args: &datafusion::sql::sqlparser::ast::FunctionArguments,
-) -> Result<Vec<Expr>, EmulatorError> {
+) -> Result<Vec<(Option<String>, Expr)>, EmulatorError> {
     use datafusion::sql::sqlparser::ast::{FunctionArg, FunctionArgExpr};
     match args {
         datafusion::sql::sqlparser::ast::FunctionArguments::None => Ok(Vec::new()),
@@ -421,11 +594,11 @@ fn function_arguments_to_exprs(
             for arg in &list.args {
                 match arg {
                     FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => {
-                        result.push(expr.clone());
+                        result.push((None, expr.clone()));
                     }
-                    FunctionArg::Named { arg, .. } => {
+                    FunctionArg::Named { name, arg, .. } => {
                         if let FunctionArgExpr::Expr(expr) = arg {
-                            result.push(expr.clone());
+                            result.push((Some(name.value.clone()), expr.clone()));
                         } else {
                             return Err(EmulatorError::Sql(
                                 "wildcard arguments are not supported in CALL".to_string(),

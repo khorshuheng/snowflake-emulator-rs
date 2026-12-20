@@ -117,13 +117,14 @@ async fn rejects_snowflake_scripting_blocks() {
 #[tokio::test]
 async fn rejects_returns_table() {
     let mut harness = Harness::new().await;
-    harness
-        .exec("CREATE PROCEDURE p_tbl() RETURNS TABLE (a NUMBER) AS 'SELECT 1 AS a'")
-        .await;
-    let err = error(&mut harness, "CALL p_tbl()").await;
+    let err = error(
+        &mut harness,
+        "CREATE PROCEDURE p_tbl() RETURNS TABLE (a NUMBER) AS 'SELECT 1 AS a'",
+    )
+    .await;
     assert!(
         err.contains("RETURNS TABLE"),
-        "expected RETURNS TABLE rejection, got: {err}"
+        "expected RETURNS TABLE rejection at CREATE, got: {err}"
     );
 }
 
@@ -197,4 +198,109 @@ async fn qualified_name_procedure() {
         rows(&harness.exec("CALL mydb.myschema.p_qual()").await),
         vec![vec!["7"]]
     );
+}
+
+#[tokio::test]
+async fn rejects_call_body_at_create() {
+    let mut harness = Harness::new().await;
+    let err = error(
+        &mut harness,
+        "CREATE PROCEDURE p_self() RETURNS NUMBER AS 'CALL p_self()'",
+    )
+    .await;
+    assert!(
+        err.contains("CALL") || err.contains("nested"),
+        "expected CALL body rejection, got: {err}"
+    );
+}
+
+#[tokio::test]
+async fn named_arguments_bind_by_name() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE PROCEDURE p_named(a NUMBER, b NUMBER) RETURNS NUMBER AS 'SELECT a * 10 + b'")
+        .await;
+    // Named args bind by name, not position.
+    assert_eq!(
+        rows(&harness.exec("CALL p_named(b => 2, a => 1)").await),
+        vec![vec!["12"]]
+    );
+}
+
+#[tokio::test]
+async fn rejects_extra_arguments() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE PROCEDURE p_one(a NUMBER) RETURNS NUMBER AS 'SELECT a'")
+        .await;
+    let err = error(&mut harness, "CALL p_one(1, 2)").await;
+    assert!(
+        err.contains("too many") || err.contains("argument"),
+        "expected extra-argument rejection, got: {err}"
+    );
+}
+
+#[tokio::test]
+async fn rejects_mixed_positional_and_named() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE PROCEDURE p_mix(a NUMBER, b NUMBER) RETURNS NUMBER AS 'SELECT a + b'")
+        .await;
+    let err = error(&mut harness, "CALL p_mix(1, b => 2)").await;
+    assert!(
+        err.contains("mix") || err.contains("positional"),
+        "expected mixing rejection, got: {err}"
+    );
+}
+
+#[tokio::test]
+async fn rejects_duplicate_parameter_names() {
+    let mut harness = Harness::new().await;
+    let err = error(
+        &mut harness,
+        "CREATE PROCEDURE p_dup(a NUMBER, a NUMBER) RETURNS NUMBER AS 'SELECT a'",
+    )
+    .await;
+    assert!(
+        err.contains("duplicate"),
+        "expected duplicate-param rejection, got: {err}"
+    );
+}
+
+#[tokio::test]
+async fn body_executes_in_procedure_namespace() {
+    let mut harness = Harness::new().await;
+    harness.exec("CREATE DATABASE ns_db").await;
+    harness.exec("CREATE SCHEMA ns_db.ns_schema").await;
+    harness
+        .exec("CREATE TABLE ns_db.ns_schema.ns_table (x NUMBER)")
+        .await;
+    harness
+        .exec("INSERT INTO ns_db.ns_schema.ns_table VALUES (42)")
+        .await;
+    // Procedure in ns_db.ns_schema references ns_table unqualified.
+    harness
+        .exec(
+            "CREATE PROCEDURE ns_db.ns_schema.p_ns() RETURNS NUMBER AS 'SELECT x FROM ns_table'",
+        )
+        .await;
+    // Called from the default namespace, the body should still resolve
+    // ns_table in the procedure's schema.
+    assert_eq!(
+        rows(&harness.exec("CALL ns_db.ns_schema.p_ns()").await),
+        vec![vec!["42"]]
+    );
+}
+
+#[tokio::test]
+async fn overload_resolution_by_argument_count() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE PROCEDURE p_ov(a NUMBER) RETURNS NUMBER AS 'SELECT 1'")
+        .await;
+    harness
+        .exec("CREATE PROCEDURE p_ov(a NUMBER, b NUMBER) RETURNS NUMBER AS 'SELECT 2'")
+        .await;
+    assert_eq!(rows(&harness.exec("CALL p_ov(1)").await), vec![vec!["1"]]);
+    assert_eq!(rows(&harness.exec("CALL p_ov(1, 2)").await), vec![vec!["2"]]);
 }

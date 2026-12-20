@@ -1196,7 +1196,7 @@ impl VisitorMut for Substituter<'_> {
 
 /// `CURRENT_DATABASE()` and `CURRENT_SCHEMA()` inside a body are the function's
 /// database and schema, not the caller's (`create-function`, usage notes).
-fn pin_current_namespace<T: VisitMut>(body: &mut T, database: &str, schema: &str) {
+pub(crate) fn pin_current_namespace<T: VisitMut>(body: &mut T, database: &str, schema: &str) {
     let mut visitor = NamespacePin { database, schema };
     let _ = body.visit(&mut visitor);
 }
@@ -1240,7 +1240,7 @@ impl VisitorMut for NamespacePin<'_> {
 }
 
 /// Resolve the body's unqualified table names against the function's schema.
-fn qualify_tables<T: VisitMut>(body: &mut T, database: &str, schema: &str) {
+pub(crate) fn qualify_tables<T: VisitMut>(body: &mut T, database: &str, schema: &str) {
     let mut visitor = TableQualifier { database, schema };
     let _ = body.visit(&mut visitor);
 }
