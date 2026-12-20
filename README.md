@@ -198,17 +198,20 @@ Implemented:
   `IN ACCOUNT`, `LIKE`, `STARTS WITH`, `LIMIT ... FROM`) with the Snowflake
   `data_type` JSON payload and a BOOLEAN `null?` column
 - `SHOW [TERSE] PRIMARY KEYS | UNIQUE KEYS [ IN { ACCOUNT | DATABASE [<db>] |
-  SCHEMA [<schema>] | TABLE [<name>] } ]` in the documented eight columns
+  SCHEMA [<schema>] | TABLE [<name>] } ]` in the nine columns live answers
   (`created_on`, `database_name`, `schema_name`, `table_name`, `column_name`,
-  `key_sequence`, `comment`, `constraint_name`): one row per key column in
+  `key_sequence`, `constraint_name`, `rely`, `comment`): one row per key column in
   declaration order, the declared or generated constraint name, a bare `IN` name
   read as a table, and the database scope as the default. `TERSE` has no effect,
-  and a constraint's `comment` is empty because the emulator records no
-  constraint comments.
-- `SHOW [TERSE] IMPORTED KEYS | FOREIGN KEYS [ IN … ]` in the seventeen-column
+  `rely` reports `false`/`true`, and a constraint's `comment` is NULL because
+  the emulator records no constraint comments.
+- `SHOW [TERSE] IMPORTED KEYS [ IN … ]` in the seventeen-column
   reference shape (`pk_*`, `fk_*`, `key_sequence`, `update_rule`, `delete_rule`,
   `fk_name`, `pk_name`, `deferrability`, `rely`, `comment`), resolving the
-  parent key's columns and name from the referenced table's sidecar. The same
+  parent key's columns and name from the referenced table's sidecar. A foreign
+  key with non-default referential actions (`ON DELETE CASCADE`, `MATCH
+  SIMPLE`, ...) is accepted but not recorded, as live answers. `SHOW FOREIGN
+  KEYS` is not answered — live rejects it as a syntax error. The same
   sidecar backs `INFORMATION_SCHEMA.TABLE_CONSTRAINTS`, `KEY_COLUMN_USAGE`,
   `CONSTRAINT_COLUMN_USAGE`, `REFERENTIAL_CONSTRAINTS` and
   `CHECK_CONSTRAINTS`; see [docs/constraints.md](docs/constraints.md).

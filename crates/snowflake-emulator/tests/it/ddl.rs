@@ -566,9 +566,11 @@ async fn alter_table_constraints_can_be_added_renamed_and_dropped() {
     );
 }
 
-/// `SHOW PRIMARY KEYS` reports the documented eight-column shape, one row per
-/// key column, with the declaration order as `key_sequence` and the declared or
-/// generated constraint name.
+/// `SHOW PRIMARY KEYS` reports the shape live 10.44 answers — nine columns
+/// with `constraint_name`, `rely` and `comment` last — one row per key column,
+/// with the declaration order as `key_sequence` and the declared or generated
+/// constraint name. (The published `show-primary-keys` page lists an older
+/// eight-column shape without `rely`.)
 #[tokio::test]
 async fn show_primary_keys_reports_key_columns() {
     let mut harness = Harness::new().await;
@@ -585,8 +587,9 @@ async fn show_primary_keys_reports_key_columns() {
             "table_name",
             "column_name",
             "key_sequence",
-            "comment",
             "constraint_name",
+            "rely",
+            "comment",
         ]
     );
     let shown = rows(&result);
@@ -597,8 +600,9 @@ async fn show_primary_keys_reports_key_columns() {
     assert_eq!(shown[0][3], "PK_SIMPLE");
     assert_eq!(shown[0][4], "ID");
     assert_eq!(shown[0][5], "1");
-    assert_eq!(shown[0][6], "");
-    assert_eq!(shown[0][7], "SYS_CONSTRAINT_PK_SIMPLE_PRIMARY_KEY_1");
+    assert_eq!(shown[0][6], "SYS_CONSTRAINT_PK_SIMPLE_PRIMARY_KEY_1");
+    assert_eq!(shown[0][7], "false");
+    assert_eq!(shown[0][8], "");
 
     // A composite key emits one row per column in declaration order, and a
     // quoted table/column keeps its stored spelling.
@@ -613,10 +617,10 @@ async fn show_primary_keys_reports_key_columns() {
     assert_eq!(shown[0][3], "MiXeD");
     assert_eq!(shown[0][4], "B");
     assert_eq!(shown[0][5], "1");
-    assert_eq!(shown[0][7], "PK_MIXED");
+    assert_eq!(shown[0][6], "PK_MIXED");
     assert_eq!(shown[1][4], "ColA");
     assert_eq!(shown[1][5], "2");
-    assert_eq!(shown[1][7], "PK_MIXED");
+    assert_eq!(shown[1][6], "PK_MIXED");
 
     // `TERSE` is accepted and has no effect on the output.
     let terse = harness
@@ -748,7 +752,7 @@ async fn show_primary_keys_tracks_alter_table_constraints() {
     let mut harness = Harness::new().await;
     harness.exec("CREATE TABLE pk_alter (a INT, b INT)").await;
     let empty = harness.exec("SHOW PRIMARY KEYS IN TABLE pk_alter").await;
-    assert_eq!(column_names(&empty).len(), 8);
+    assert_eq!(column_names(&empty).len(), 9);
     assert!(rows(&empty).is_empty());
 
     harness
@@ -757,13 +761,13 @@ async fn show_primary_keys_tracks_alter_table_constraints() {
     let shown = rows(&harness.exec("SHOW PRIMARY KEYS IN TABLE pk_alter").await);
     assert_eq!(shown.len(), 1, "{shown:?}");
     assert_eq!(shown[0][4], "A");
-    assert_eq!(shown[0][7], "PK_A");
+    assert_eq!(shown[0][6], "PK_A");
 
     harness
         .exec("ALTER TABLE pk_alter RENAME CONSTRAINT pk_a TO pk_b")
         .await;
     let shown = rows(&harness.exec("SHOW PRIMARY KEYS IN TABLE pk_alter").await);
-    assert_eq!(shown[0][7], "PK_B");
+    assert_eq!(shown[0][6], "PK_B");
 
     harness
         .exec("ALTER TABLE pk_alter DROP CONSTRAINT pk_b")
@@ -771,7 +775,7 @@ async fn show_primary_keys_tracks_alter_table_constraints() {
     assert!(rows(&harness.exec("SHOW PRIMARY KEYS IN TABLE pk_alter").await).is_empty());
 }
 
-/// `SHOW UNIQUE KEYS` reports the same eight-column shape as `SHOW PRIMARY
+/// `SHOW UNIQUE KEYS` reports the same nine-column shape as `SHOW PRIMARY
 /// KEYS`, one row per key column in declaration order, across the same scopes
 /// and `ALTER TABLE` changes.
 #[tokio::test]
@@ -788,8 +792,9 @@ async fn show_unique_keys_reports_key_columns() {
             "table_name",
             "column_name",
             "key_sequence",
-            "comment",
             "constraint_name",
+            "rely",
+            "comment",
         ]
     );
     assert!(rows(&empty).is_empty());
@@ -804,13 +809,14 @@ async fn show_unique_keys_reports_key_columns() {
     assert_eq!(shown.len(), 3, "{shown:?}");
     assert_eq!(shown[0][4], "EMAIL");
     assert_eq!(shown[0][5], "1");
-    assert_eq!(shown[0][7], "SYS_CONSTRAINT_UK_SIMPLE_UNIQUE_1");
+    assert_eq!(shown[0][6], "SYS_CONSTRAINT_UK_SIMPLE_UNIQUE_1");
+    assert_eq!(shown[0][7], "false");
     assert_eq!(shown[1][4], "B");
     assert_eq!(shown[1][5], "1");
-    assert_eq!(shown[1][7], "UK_AB");
+    assert_eq!(shown[1][6], "UK_AB");
     assert_eq!(shown[2][4], "A");
     assert_eq!(shown[2][5], "2");
-    assert_eq!(shown[2][7], "UK_AB");
+    assert_eq!(shown[2][6], "UK_AB");
 
     // `TERSE` is accepted with no effect, and `IN SCHEMA` lists the schema.
     let terse = harness
@@ -830,7 +836,7 @@ async fn show_unique_keys_reports_key_columns() {
     assert!(
         rows(&harness.exec("SHOW UNIQUE KEYS IN TABLE uk_simple").await)
             .iter()
-            .any(|row| row[7] == "UK_A" && row[4] == "A")
+            .any(|row| row[6] == "UK_A" && row[4] == "A")
     );
     harness
         .exec("ALTER TABLE uk_simple RENAME CONSTRAINT uk_a TO uk_r")
@@ -838,7 +844,7 @@ async fn show_unique_keys_reports_key_columns() {
     assert!(
         rows(&harness.exec("SHOW UNIQUE KEYS IN TABLE uk_simple").await)
             .iter()
-            .any(|row| row[7] == "UK_R" && row[4] == "A")
+            .any(|row| row[6] == "UK_R" && row[4] == "A")
     );
     harness
         .exec("ALTER TABLE uk_simple DROP CONSTRAINT uk_r")
@@ -846,16 +852,16 @@ async fn show_unique_keys_reports_key_columns() {
     assert!(
         !rows(&harness.exec("SHOW UNIQUE KEYS IN TABLE uk_simple").await)
             .iter()
-            .any(|row| row[7] == "UK_R")
+            .any(|row| row[6] == "UK_R")
     );
 }
 
-/// `SHOW IMPORTED KEYS` and its `SHOW FOREIGN KEYS` alias report the
-/// seventeen-column reference shape: composite columns in key order, the
-/// referenced key's name and columns from the parent sidecar, and the declared
-/// update/delete rules.
+/// `SHOW IMPORTED KEYS` reports the seventeen-column reference shape live
+/// answers: composite columns in key order, the referenced key's name and
+/// columns from the parent sidecar, and the default rules. `SHOW FOREIGN
+/// KEYS` is not a statement live answers — it fails as a syntax error.
 #[tokio::test]
-async fn show_imported_and_foreign_keys_report_the_reference() {
+async fn show_imported_keys_reports_the_reference() {
     let mut harness = Harness::new().await;
     harness
         .exec("CREATE TABLE fk_parent (id1 INT, id2 INT, CONSTRAINT fk_parent_pk PRIMARY KEY (id1, id2))")
@@ -863,8 +869,7 @@ async fn show_imported_and_foreign_keys_report_the_reference() {
     harness
         .exec(
             "CREATE TABLE fk_child (px INT, py INT, v VARCHAR, \
-             CONSTRAINT fk_child_ref FOREIGN KEY (px, py) REFERENCES fk_parent (id1, id2) \
-             MATCH SIMPLE ON DELETE CASCADE ON UPDATE SET NULL)",
+             CONSTRAINT fk_child_ref FOREIGN KEY (px, py) REFERENCES fk_parent (id1, id2))",
         )
         .await;
     harness
@@ -909,21 +914,20 @@ async fn show_imported_and_foreign_keys_report_the_reference() {
     assert_eq!(shown[0][7], "FK_CHILD");
     assert_eq!(shown[0][8], "PX");
     assert_eq!(shown[0][9], "1");
-    assert_eq!(shown[0][10], "SET NULL");
-    assert_eq!(shown[0][11], "CASCADE");
+    assert_eq!(shown[0][10], "NO ACTION");
+    assert_eq!(shown[0][11], "NO ACTION");
     assert_eq!(shown[0][12], "FK_CHILD_REF");
     assert_eq!(shown[0][13], "FK_PARENT_PK");
     assert_eq!(shown[0][14], "NOT DEFERRABLE");
-    assert_eq!(shown[0][15], "NORELY");
+    assert_eq!(shown[0][15], "false");
     assert_eq!(shown[0][16], "");
     assert_eq!(shown[1][4], "ID2");
     assert_eq!(shown[1][8], "PY");
     assert_eq!(shown[1][9], "2");
 
-    // `SHOW FOREIGN KEYS` is the same statement under its other documented name.
-    let foreign = harness.exec("SHOW FOREIGN KEYS IN TABLE fk_child").await;
-    assert_eq!(column_names(&foreign), column_names(&result));
-    assert_eq!(rows(&foreign), shown);
+    // `SHOW FOREIGN KEYS` is not a statement live answers: it fails rather
+    // than aliasing `SHOW IMPORTED KEYS`.
+    error_of(&mut harness, "SHOW FOREIGN KEYS IN TABLE fk_child").await;
 
     // Without a referred column list, the parent's primary key supplies the
     // columns and name; the documented defaults fill the rule columns.
@@ -952,6 +956,70 @@ async fn show_imported_and_foreign_keys_report_the_reference() {
     );
 }
 
+/// Live Snowflake accepts a foreign key whose referential actions are not the
+/// defaults but records no constraint for it: the DDL succeeds and the key is
+/// absent from `SHOW IMPORTED KEYS` and every INFORMATION_SCHEMA view. Only
+/// the default actions (`NO ACTION`, spelled out or not) and `MATCH FULL` are
+/// recorded. The emulator mirrors the observed behavior.
+#[tokio::test]
+async fn foreign_keys_with_nondefault_actions_are_accepted_but_not_recorded() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE TABLE nd_parent (x INT, CONSTRAINT nd_parent_pk PRIMARY KEY (x))")
+        .await;
+    for (table, clause) in [
+        ("nd_cascade", "ON DELETE CASCADE"),
+        ("nd_setupd", "ON UPDATE SET NULL"),
+        ("nd_matchs", "MATCH SIMPLE"),
+        ("nd_matchp", "MATCH PARTIAL"),
+    ] {
+        harness
+            .exec(&format!(
+                "CREATE TABLE {table} (a INT, CONSTRAINT {table}_fk \
+                 FOREIGN KEY (a) REFERENCES nd_parent (x) {clause})"
+            ))
+            .await;
+        // The DDL succeeded, but no surface reports the constraint.
+        let shown = harness.exec(&format!("SHOW IMPORTED KEYS IN TABLE {table}")).await;
+        assert!(rows(&shown).is_empty(), "{table}: {shown:?}");
+        let view = harness
+            .exec(&format!(
+                "SELECT constraint_name FROM information_schema.table_constraints \
+                 WHERE constraint_name = '{table}_fk'"
+            ))
+            .await;
+        assert!(rows(&view).is_empty(), "{table}: {view:?}");
+    }
+    // Inline column-level references with a non-default action drop as well.
+    harness
+        .exec("CREATE TABLE nd_inline (a INT REFERENCES nd_parent (x) ON DELETE CASCADE)")
+        .await;
+    assert!(rows(&harness.exec("SHOW IMPORTED KEYS IN TABLE nd_inline").await).is_empty());
+
+    // The default action spelled out, and MATCH FULL, are recorded.
+    harness
+        .exec(
+            "CREATE TABLE nd_kept (a INT, CONSTRAINT nd_kept_fk FOREIGN KEY (a) \
+             REFERENCES nd_parent (x) ON DELETE NO ACTION ON UPDATE NO ACTION MATCH FULL)",
+        )
+        .await;
+    let shown = rows(&harness.exec("SHOW IMPORTED KEYS IN TABLE nd_kept").await);
+    assert_eq!(shown.len(), 1, "{shown:?}");
+    assert_eq!(shown[0][10], "NO ACTION");
+    assert_eq!(shown[0][11], "NO ACTION");
+    assert_eq!(shown[0][13], "ND_PARENT_PK");
+    let view = rows(
+        &harness
+            .exec(
+                "SELECT match_option, update_rule, delete_rule \
+                 FROM information_schema.referential_constraints \
+                 WHERE constraint_name = 'ND_KEPT_FK'",
+            )
+            .await,
+    );
+    assert_eq!(view, vec![vec!["FULL", "NO ACTION", "NO ACTION"]]);
+}
+
 /// The five constraint views read the same sidecar as `SHOW … KEYS` and
 /// `DESCRIBE`: documented column sets, composite key ordering, FK rules, and a
 /// `UNIQUE` row set that agrees column for column with `SHOW UNIQUE KEYS`.
@@ -967,7 +1035,7 @@ async fn information_schema_constraint_views_agree_with_show_keys() {
              fa INT, fb INT, score INT CHECK (score > 0), \
              CONSTRAINT ci_child_uq UNIQUE (email, id), \
              CONSTRAINT ci_child_fk FOREIGN KEY (fa, fb) REFERENCES ci_parent (a, b) \
-             MATCH SIMPLE ON DELETE CASCADE ON UPDATE SET NULL)",
+             MATCH FULL)",
         )
         .await;
 
@@ -1070,23 +1138,23 @@ async fn information_schema_constraint_views_agree_with_show_keys() {
     assert_eq!(
         table_constraints,
         vec![
-            vec!["CI_CHILD_FK", "CI_CHILD", "FOREIGN KEY", "NO", "NORELY"],
+            vec!["CI_CHILD_FK", "CI_CHILD", "FOREIGN KEY", "NO", "NO"],
             vec![
                 "SYS_CONSTRAINT_CI_CHILD_PRIMARY_KEY_1",
                 "CI_CHILD",
                 "PRIMARY KEY",
                 "NO",
-                "NORELY"
+                "NO"
             ],
-            vec!["CI_CHILD_UQ", "CI_CHILD", "UNIQUE", "NO", "NORELY"],
+            vec!["CI_CHILD_UQ", "CI_CHILD", "UNIQUE", "NO", "NO"],
             vec![
                 "SYS_CONSTRAINT_CI_CHILD_UNIQUE_2",
                 "CI_CHILD",
                 "UNIQUE",
                 "NO",
-                "NORELY"
+                "NO"
             ],
-            vec!["CI_PARENT_PK", "CI_PARENT", "PRIMARY KEY", "NO", "NORELY"],
+            vec!["CI_PARENT_PK", "CI_PARENT", "PRIMARY KEY", "NO", "NO"],
         ]
     );
 
@@ -1094,7 +1162,7 @@ async fn information_schema_constraint_views_agree_with_show_keys() {
     let shown_unique = rows(&harness.exec("SHOW UNIQUE KEYS IN TABLE ci_child").await);
     let mut shown_unique: Vec<(String, String, String)> = shown_unique
         .into_iter()
-        .map(|row| (row[7].clone(), row[4].clone(), row[5].clone()))
+        .map(|row| (row[6].clone(), row[4].clone(), row[5].clone()))
         .collect();
     shown_unique.sort();
     let usage_unique = rows(
@@ -1161,9 +1229,9 @@ async fn information_schema_constraint_views_agree_with_show_keys() {
             "EMULATOR_DB",
             "PUBLIC",
             "CI_PARENT_PK",
-            "SIMPLE",
-            "SET NULL",
-            "CASCADE",
+            "FULL",
+            "NO ACTION",
+            "NO ACTION",
         ]]
     );
 
@@ -1441,8 +1509,8 @@ async fn show_keys_refuses_unsupported_flags_by_name() {
             "SHOW EXTENDED UNIQUE KEYS is not supported",
         ),
         (
-            "SHOW EXTERNAL FOREIGN KEYS",
-            "SHOW EXTERNAL FOREIGN KEYS is not supported",
+            "SHOW EXTERNAL IMPORTED KEYS",
+            "SHOW EXTERNAL IMPORTED KEYS is not supported",
         ),
         (
             "SHOW FULL IMPORTED KEYS",
