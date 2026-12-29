@@ -380,7 +380,6 @@ impl Engine {
                     session,
                     into,
                     into_columns.as_deref(),
-                    file_format,
                     copy_options,
                     &query,
                     stage_tables,
@@ -623,17 +622,11 @@ impl Engine {
         session: &mut Session,
         into: &ObjectName,
         into_columns: Option<&[Ident]>,
-        file_format: &KeyValueOptions,
         copy_options: &KeyValueOptions,
         query: &Statement,
         stage_tables: &[String],
         request: &ExecuteRequest<'_>,
     ) -> Result<QueryResult, EmulatorError> {
-        // `file_format` is consumed by `stage_scan::attach` before this point: it
-        // overrides the stage default when a stage reference in the query has no
-        // format clause of its own. By the time the query runs, the staged files
-        // are already parsed into batches, so there is nothing left to apply it to.
-        let _ = file_format;
         let (database, schema, table) = resolve_table_name(into, session)?;
         let provider = self
             .catalog
