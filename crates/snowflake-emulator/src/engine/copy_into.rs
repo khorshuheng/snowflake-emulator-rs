@@ -436,8 +436,7 @@ impl Engine {
             format.file_type = file_type;
         }
         let (database, schema, table) = resolve_table_name(into, session)?;
-        let provider = self
-            .catalog
+        let provider = session
             .table_provider(&database, &schema, &table)
             .await?;
         let Some(snowflake_table) =
@@ -628,8 +627,7 @@ impl Engine {
         request: &ExecuteRequest<'_>,
     ) -> Result<QueryResult, EmulatorError> {
         let (database, schema, table) = resolve_table_name(into, session)?;
-        let provider = self
-            .catalog
+        let provider = session
             .table_provider(&database, &schema, &table)
             .await?;
         let Some(snowflake_table) =

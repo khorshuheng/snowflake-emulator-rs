@@ -3208,3 +3208,52 @@ async fn copy_into_fills_declared_defaults_for_omitted_columns() {
         "{error}"
     );
 }
+
+#[tokio::test]
+async fn copy_into_temp_table_from_stage_and_query() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE TEMPORARY TABLE temp_target (id NUMBER(38,0), name VARCHAR(20))")
+        .await;
+    harness.exec("CREATE STAGE temp_copy_stage").await;
+    let stage_dir = harness.stage_dir("temp_copy_stage");
+    std::fs::create_dir_all(&stage_dir).unwrap();
+    write_csv(&stage_dir.join("data.csv"), "1,alpha\n2,beta\n");
+
+    // COPY INTO <temp table> FROM @stage — resolves the target through
+    // session.table_provider, which checks the temp store before the catalog.
+    let copy = harness
+        .exec("COPY INTO temp_target FROM @temp_copy_stage")
+        .await;
+    assert_eq!(rows(&copy)[0][1], "LOADED");
+    assert_eq!(rows(&copy)[0][3], "2");
+
+    let select = harness
+        .exec("SELECT id, name FROM temp_target ORDER BY id")
+        .await;
+    assert_eq!(
+        rows(&select),
+        vec![
+            vec!["1".to_string(), "alpha".to_string()],
+            vec!["2".to_string(), "beta".to_string()],
+        ]
+    );
+
+    // COPY INTO <temp table> FROM (SELECT ...) — same resolution path.
+    harness.exec("TRUNCATE TABLE temp_target").await;
+    let copy2 = harness
+        .exec("COPY INTO temp_target FROM (SELECT $1::INT, $2 FROM @temp_copy_stage)")
+        .await;
+    assert_eq!(rows(&copy2)[0][1], "LOADED");
+
+    let select2 = harness
+        .exec("SELECT id, name FROM temp_target ORDER BY id")
+        .await;
+    assert_eq!(
+        rows(&select2),
+        vec![
+            vec!["1".to_string(), "alpha".to_string()],
+            vec!["2".to_string(), "beta".to_string()],
+        ]
+    );
+}
