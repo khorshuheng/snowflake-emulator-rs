@@ -1156,6 +1156,63 @@ async fn copy_into_from_query_empty_file_format_is_noop() {
 }
 
 #[tokio::test]
+async fn copy_into_location_file_format_does_not_override_input_parsing() {
+    let mut harness = Harness::new().await;
+    // The input stage reads pipe-delimited files via its own format.
+    harness
+        .exec("CREATE STAGE in_stage FILE_FORMAT=(TYPE=CSV FIELD_DELIMITER='|' SKIP_HEADER=1)")
+        .await;
+    let stage_dir = harness.stage_dir("in_stage");
+    std::fs::create_dir_all(&stage_dir).unwrap();
+    write_csv(&stage_dir.join("data.csv"), "id|name\n1|alpha\n2|beta\n");
+    harness.exec("CREATE STAGE out_stage").await;
+
+    // On an unload, FILE_FORMAT controls the output files, not how the
+    // input stage is parsed. If the COPY-level format leaked into input
+    // parsing, the comma delimiter would not split on pipes and the query
+    // would produce wrong columns or fail.
+    let unload = harness
+        .exec(
+            "COPY INTO @out_stage/data FROM (SELECT $1::INT, $2 FROM @in_stage) \
+             FILE_FORMAT=(TYPE=CSV)",
+        )
+        .await;
+    assert_eq!(
+        column_names(&unload),
+        vec!["file", "size", "row_count", "row_parsed"]
+    );
+    let unloaded = rows(&unload);
+    assert_eq!(unloaded[0][2], "2", "row_count: {unloaded:?}");
+}
+
+#[tokio::test]
+async fn copy_into_from_query_nonexistent_format_name_errors() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE TABLE t (id NUMBER(38,0))")
+        .await;
+    harness.exec("CREATE STAGE s").await;
+    let dir = harness.stage_dir("s");
+    std::fs::create_dir_all(&dir).unwrap();
+    write_csv(&dir.join("d.csv"), "1\n");
+
+    // A named format that does not exist must surface a clear error, not a
+    // silent wrong-format load. The lookup happens inside
+    // stage_scan::attach -> register_reference -> read_format.
+    let error = harness
+        .try_exec(
+            "COPY INTO t FROM (SELECT $1::INT FROM @s) \
+             FILE_FORMAT=(FORMAT_NAME='does_not_exist')",
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("does not exist"),
+        "expected 'does not exist' error, got: {error}"
+    );
+}
+
+#[tokio::test]
 async fn copy_into_location_unloads_csv_and_parquet() {
     let mut harness = Harness::new().await;
     harness
