@@ -2581,6 +2581,42 @@ async fn show_columns_filters_columns_and_ignores_name_only_clauses() {
     );
 }
 
+/// `SHOW COLUMNS` without a named table enumerates the shared catalog; the
+/// session's temporary tables must be merged into that enumeration and
+/// resolved through the session-aware provider lookup.
+#[tokio::test]
+async fn show_columns_includes_temp_tables_in_enumeration() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE TEMPORARY TABLE temp_shown (a INT, b VARCHAR(5))")
+        .await;
+    harness.exec("CREATE TABLE perm_shown (x INT)").await;
+
+    // Enumeration path (no IN TABLE): both permanent and temp tables appear.
+    let show = harness.exec("SHOW COLUMNS IN SCHEMA PUBLIC").await;
+    let table_names: Vec<String> = rows(&show)
+        .iter()
+        .map(|row| row[0].clone())
+        .collect();
+    assert!(
+        table_names.iter().any(|name| name.eq_ignore_ascii_case("TEMP_SHOWN")),
+        "temp table missing from SHOW COLUMNS enumeration: {table_names:?}"
+    );
+    assert!(
+        table_names.iter().any(|name| name.eq_ignore_ascii_case("PERM_SHOWN")),
+        "permanent table missing from SHOW COLUMNS enumeration: {table_names:?}"
+    );
+
+    // Named path (IN TABLE): already worked, verify it still does.
+    let named = harness.exec("SHOW COLUMNS IN TABLE temp_shown").await;
+    let named_columns: Vec<String> = rows(&named)
+        .iter()
+        .map(|row| row[2].clone())
+        .collect();
+    assert!(named_columns.iter().any(|c| c.eq_ignore_ascii_case("A")));
+    assert!(named_columns.iter().any(|c| c.eq_ignore_ascii_case("B")));
+}
+
 /// `info-schema/columns` defines the identity fields: `IS_IDENTITY`, a `BY
 /// DEFAULT` generation, the clause's own `START`/`INCREMENT`, a `NO` cycle, and
 /// `IDENTITY_ORDERED` as `YES`/`NO` for `ORDER`/`NOORDER`. `IDENTITY_MAXIMUM` and

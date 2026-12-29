@@ -1,6 +1,7 @@
 //! Statement handlers for the  and  families: SHOW TABLES/VIEWS/DATABASES/SCHEMAS/COLUMNS and DESCRIBE TABLE/VIEW.
 
 use super::*;
+use datafusion::catalog::CatalogProvider;
 
 impl Engine {
     /// `SHOW [TERSE] TABLES [ LIKE ] [ IN … ] [ STARTS WITH ] [ LIMIT n [ FROM ] ]`
@@ -728,13 +729,13 @@ impl Engine {
         //
         // Resolve the visible tables first so the output is deterministic.
         let mut targets: Vec<(String, String, String)> = Vec::new();
-        for database in databases {
+        for database in &databases {
             let schemas = match &schema_filter {
                 Some(schema) => vec![schema.clone()],
-                None => self.catalog.schema_names(&database).await,
+                None => self.catalog.schema_names(database).await,
             };
             for schema in schemas {
-                for table in self.catalog.table_names(&database, &schema).await {
+                for table in self.catalog.table_names(database, &schema).await {
                     if let Some(filter) = &table_filter
                         && !table.eq_ignore_ascii_case(filter)
                     {
@@ -744,12 +745,36 @@ impl Engine {
                 }
             }
         }
+        // Session temp tables are not in the shared catalog's enumeration.
+        // Merge them in, including schemas that exist only in the temp store.
+        for database in &databases {
+            let temp_schemas: Vec<String> = match &schema_filter {
+                Some(schema) => vec![schema.clone()],
+                None => session
+                    .temp()
+                    .database(database)
+                    .map(|catalog| catalog.schema_names())
+                    .unwrap_or_default(),
+            };
+            for schema in temp_schemas {
+                for table in session.temp().table_names(database, &schema) {
+                    if let Some(filter) = &table_filter
+                        && !table.eq_ignore_ascii_case(filter)
+                    {
+                        continue;
+                    }
+                    let key = (database.clone(), schema.clone(), table);
+                    if !targets.contains(&key) {
+                        targets.push(key);
+                    }
+                }
+            }
+        }
         targets.sort();
 
         let mut rows: Vec<ShowColumnRow> = Vec::new();
         for (database, schema, table) in targets {
-            let provider = self
-                .catalog
+            let provider = session
                 .table_provider(&database, &schema, &table)
                 .await?;
             let Some(provider_table) =
