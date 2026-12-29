@@ -47,8 +47,7 @@ impl Engine {
             return Err(EmulatorError::ObjectExists(display));
         }
         if self
-            .catalog
-            .lookup_table_provider(&database, &schema, &name)
+            .lookup_table_provider(session, &database, &schema, &name)
             .await
             .is_some()
         {

@@ -457,6 +457,26 @@ async fn duplicate_object_errors_report_snowflake_codes() {
     }
 }
 
+/// A temporary table holds its name in the table/view namespace too:
+/// `CREATE VIEW` must see it through the session-aware lookup, not just the
+/// shared catalog.
+#[tokio::test]
+async fn create_view_rejects_a_name_held_by_a_temp_table() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE TEMPORARY TABLE temp_taken (a INT)")
+        .await;
+    let error = harness
+        .try_exec("CREATE VIEW temp_taken AS SELECT 1 AS x")
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "001998", "{error}");
+    assert_eq!(
+        error.to_string(),
+        "Object 'TEMP_TAKEN' already exists as TABLE"
+    );
+}
+
 #[tokio::test]
 async fn add_column_if_not_exists_is_a_no_op_but_a_duplicate_errors() {
     let mut harness = Harness::new().await;
