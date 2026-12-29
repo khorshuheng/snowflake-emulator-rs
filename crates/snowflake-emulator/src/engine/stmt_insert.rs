@@ -821,8 +821,7 @@ impl Engine {
         if let TableObject::TableName(name) = &insert.table
             && let Ok((database, schema, table)) = resolve_table_name(name, session)
             && let Some(provider) = self
-                .catalog
-                .lookup_table_provider(&database, &schema, &table)
+                .lookup_table_provider(session, &database, &schema, &table)
                 .await
             && let Some(provider_table) =
                 (provider.as_ref() as &dyn Any).downcast_ref::<SnowflakeTable>()
@@ -880,8 +879,7 @@ impl Engine {
         };
         let (database, schema, table) = resolve_table_name(name, session)?;
         let Some(provider) = self
-            .catalog
-            .lookup_table_provider(&database, &schema, &table)
+            .lookup_table_provider(session, &database, &schema, &table)
             .await
         else {
             return Ok(false);

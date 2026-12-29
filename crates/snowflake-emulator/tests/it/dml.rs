@@ -2542,3 +2542,26 @@ async fn update_and_delete_reach_a_quoted_column_whose_name_has_a_dot() {
         vec![vec!["9".to_string()]]
     );
 }
+
+/// The INSERT length guard resolves the target table through
+/// `self.lookup_table_provider(session, …)`, which checks the session temp
+/// store before the shared catalog. Without that, a temporary table's
+/// `VARCHAR(n)` limit was silently skipped.
+#[tokio::test]
+async fn insert_into_temp_table_enforces_declared_text_length() {
+    let mut h = Harness::new().await;
+    exec(&mut h, "CREATE TEMPORARY TABLE temp_len (s VARCHAR(3))").await;
+    let error = failure(&mut h, "INSERT INTO temp_len VALUES ('toolong')").await;
+    assert_eq!(error.code(), "100078", "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("too long and would be truncated"),
+        "{error}"
+    );
+    exec(&mut h, "INSERT INTO temp_len VALUES ('abc')").await;
+    assert_eq!(
+        exec(&mut h, "SELECT s FROM temp_len").await,
+        vec![vec!["abc".to_string()]]
+    );
+}
