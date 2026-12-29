@@ -149,11 +149,11 @@ use datafusion::dataframe::DataFrame;
 use datafusion::logical_expr::{Expr as LogicalExpr, ExprSchemable, LogicalPlan};
 use datafusion::scalar::ScalarValue;
 use datafusion::sql::sqlparser::ast::{
-    AlterTableOperation, ColumnDef, ColumnOption, CommentDef, CreateTableLikeKind,
-    CreateTableOptions, Expr as SqlExpr, Ident, IdentityPropertyFormatKind, IdentityPropertyKind,
-    IdentityPropertyOrder, ObjectName, ObjectNamePart, ObjectType, SchemaName, SelectItem, Set,
-    SetExpr, SqlOption, Statement, TableConstraint, TableFactor, Use, Value as SqlValue, VisitMut,
-    VisitorMut,
+    AlterTableOperation, ColumnDef, ColumnOption, CommentDef, CopyIntoSnowflakeKind,
+    CreateTableLikeKind, CreateTableOptions, Expr as SqlExpr, Ident, IdentityPropertyFormatKind,
+    IdentityPropertyKind, IdentityPropertyOrder, ObjectName, ObjectNamePart, ObjectType,
+    SchemaName, SelectItem, Set, SetExpr, SqlOption, Statement, TableConstraint, TableFactor, Use,
+    Value as SqlValue, VisitMut, VisitorMut,
     helpers::key_value_options::{KeyValueOption, KeyValueOptionKind, KeyValueOptions},
 };
 use datafusion::sql::sqlparser::dialect::SnowflakeDialect;
@@ -459,7 +459,29 @@ impl Engine {
             // its `$<name>` references are substituted here. Without this a
             // variable in the transform subquery failed as an unbound placeholder.
             variables::rewrite_statement(&mut query, &session.variables)?;
-            let stage_tables = stage_scan::attach(&self.catalog, session, &mut query).await?;
+            // The COPY INTO's own FILE_FORMAT clause overrides the stage default
+            // when a stage reference in the query has no format clause of its own.
+            // This applies only to loads (INTO <table>): for unloads (INTO
+            // <location>) FILE_FORMAT controls the output files, not how any
+            // staged input is parsed.
+            let format_override = match &copy.statement {
+                Statement::CopyIntoSnowflake {
+                    kind: CopyIntoSnowflakeKind::Table,
+                    file_format,
+                    ..
+                } => {
+                    let pairs = stage_file_format::option_pairs(file_format)?;
+                    if pairs.is_empty() { None } else { Some(pairs) }
+                }
+                _ => None,
+            };
+            let stage_tables = stage_scan::attach(
+                &self.catalog,
+                session,
+                &mut query,
+                format_override.as_deref(),
+            )
+            .await?;
             let outcome = self
                 .copy_into_from_query(
                     session,
@@ -942,7 +964,7 @@ impl Engine {
         }
         // `@stage` references become temporary tables that must disappear again
         // once the statement is done.
-        let stage_tables = stage_scan::attach(&self.catalog, session, statement).await?;
+        let stage_tables = stage_scan::attach(&self.catalog, session, statement, None).await?;
         // Boxed: the statement planner's future is large in debug builds and the
         // chain already holds the parsed statement set.
         let outcome =
@@ -1196,8 +1218,6 @@ fn declared_column(
 /// transaction has to stage the target of every DML statement, including the
 /// single-commit ones.
 fn statement_write_targets(statement: &Statement) -> Vec<ObjectName> {
-    use datafusion::sql::sqlparser::ast::CopyIntoSnowflakeKind;
-
     match statement {
         Statement::Update(update) => match &update.table.relation {
             TableFactor::Table { name, .. } => vec![name.clone()],

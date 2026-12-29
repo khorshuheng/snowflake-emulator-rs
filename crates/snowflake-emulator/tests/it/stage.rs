@@ -999,6 +999,163 @@ async fn copy_into_from_query_casts_variant_fields() {
 }
 
 #[tokio::test]
+async fn copy_into_from_query_file_format_overrides_stage_default() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE TABLE piped (id NUMBER(38,0), name VARCHAR(20))")
+        .await;
+    // The stage default is comma-separated; the COPY clause switches to pipes.
+    harness
+        .exec("CREATE STAGE pipe_stage FILE_FORMAT=(TYPE=CSV SKIP_HEADER=1)")
+        .await;
+    let stage_dir = harness.stage_dir("pipe_stage");
+    std::fs::create_dir_all(&stage_dir).unwrap();
+    write_csv(&stage_dir.join("data.csv"), "id|name\n1|alpha\n2|beta\n");
+
+    let copy = harness
+        .exec(
+            "COPY INTO piped FROM (SELECT $1::INT, $2 FROM @pipe_stage) \
+             FILE_FORMAT=(TYPE=CSV FIELD_DELIMITER='|' SKIP_HEADER=1)",
+        )
+        .await;
+    assert_eq!(rows(&copy)[0][1], "LOADED");
+    assert_eq!(rows(&copy)[0][3], "2");
+
+    let select = harness.exec("SELECT id, name FROM piped ORDER BY id").await;
+    assert_eq!(
+        rows(&select),
+        vec![
+            vec!["1".to_string(), "alpha".to_string()],
+            vec!["2".to_string(), "beta".to_string()],
+        ]
+    );
+}
+
+#[tokio::test]
+async fn copy_into_from_query_file_format_named_format() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE TABLE named_fmt_target (id NUMBER(38,0), name VARCHAR(20))")
+        .await;
+    harness
+        .exec("CREATE FILE FORMAT pipe_format TYPE=CSV FIELD_DELIMITER='|' SKIP_HEADER=1")
+        .await;
+    harness.exec("CREATE STAGE named_fmt_stage").await;
+    let stage_dir = harness.stage_dir("named_fmt_stage");
+    std::fs::create_dir_all(&stage_dir).unwrap();
+    write_csv(&stage_dir.join("data.csv"), "id|name\n1|alpha\n2|beta\n");
+
+    let copy = harness
+        .exec(
+            "COPY INTO named_fmt_target FROM (SELECT $1::INT, $2 FROM @named_fmt_stage) \
+             FILE_FORMAT=(FORMAT_NAME='pipe_format')",
+        )
+        .await;
+    assert_eq!(rows(&copy)[0][1], "LOADED");
+
+    let select = harness
+        .exec("SELECT id, name FROM named_fmt_target ORDER BY id")
+        .await;
+    assert_eq!(
+        rows(&select),
+        vec![
+            vec!["1".to_string(), "alpha".to_string()],
+            vec!["2".to_string(), "beta".to_string()],
+        ]
+    );
+}
+
+#[tokio::test]
+async fn copy_into_from_query_stage_reference_format_wins_over_copy_clause() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE TABLE precedence (id NUMBER(38,0), name VARCHAR(20))")
+        .await;
+    harness.exec("CREATE STAGE prec_stage").await;
+    let stage_dir = harness.stage_dir("prec_stage");
+    std::fs::create_dir_all(&stage_dir).unwrap();
+    write_csv(&stage_dir.join("data.csv"), "id|name\n1|alpha\n");
+
+    // The stage reference's own FILE_FORMAT clause is more specific than the
+    // COPY-level one and wins.
+    let copy = harness
+        .exec(
+            "COPY INTO precedence FROM (\
+             SELECT $1::INT, $2 FROM @prec_stage (FILE_FORMAT => (TYPE=CSV, FIELD_DELIMITER='|', SKIP_HEADER=1))\
+             ) FILE_FORMAT=(TYPE=CSV FIELD_DELIMITER=',')",
+        )
+        .await;
+    assert_eq!(rows(&copy)[0][1], "LOADED");
+
+    let select = harness.exec("SELECT id, name FROM precedence").await;
+    assert_eq!(
+        rows(&select),
+        vec![vec!["1".to_string(), "alpha".to_string()]]
+    );
+}
+
+#[tokio::test]
+async fn copy_into_from_query_file_format_json() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE TABLE json_ff (id NUMBER(38,0), name VARCHAR(20))")
+        .await;
+    // Stage default is CSV; the COPY clause switches to JSON.
+    harness.exec("CREATE STAGE json_ff_stage").await;
+    let stage_dir = harness.stage_dir("json_ff_stage");
+    std::fs::create_dir_all(&stage_dir).unwrap();
+    std::fs::write(
+        stage_dir.join("data.json"),
+        "{\"id\": 1, \"name\": \"alpha\"}\n{\"id\": 2, \"name\": \"beta\"}\n",
+    )
+    .unwrap();
+
+    let copy = harness
+        .exec(
+            "COPY INTO json_ff FROM (SELECT $1:id::INT, $1:name FROM @json_ff_stage) \
+             FILE_FORMAT=(TYPE=JSON)",
+        )
+        .await;
+    assert_eq!(rows(&copy)[0][1], "LOADED");
+    assert_eq!(rows(&copy)[0][3], "2");
+
+    let select = harness.exec("SELECT id, name FROM json_ff ORDER BY id").await;
+    assert_eq!(
+        rows(&select),
+        vec![
+            vec!["1".to_string(), "alpha".to_string()],
+            vec!["2".to_string(), "beta".to_string()],
+        ]
+    );
+}
+
+#[tokio::test]
+async fn copy_into_from_query_empty_file_format_is_noop() {
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE TABLE noop_ff (id NUMBER(38,0), name VARCHAR(20))")
+        .await;
+    harness
+        .exec("CREATE STAGE noop_stage FILE_FORMAT=(TYPE=CSV SKIP_HEADER=1)")
+        .await;
+    let stage_dir = harness.stage_dir("noop_stage");
+    std::fs::create_dir_all(&stage_dir).unwrap();
+    write_csv(&stage_dir.join("data.csv"), "id,name\n1,alpha\n");
+
+    // No FILE_FORMAT clause at all: the stage default applies, as before.
+    let copy = harness
+        .exec("COPY INTO noop_ff FROM (SELECT $1::INT, $2 FROM @noop_stage)")
+        .await;
+    assert_eq!(rows(&copy)[0][1], "LOADED");
+
+    let select = harness.exec("SELECT id, name FROM noop_ff").await;
+    assert_eq!(
+        rows(&select),
+        vec![vec!["1".to_string(), "alpha".to_string()]]
+    );
+}
+
+#[tokio::test]
 async fn copy_into_location_unloads_csv_and_parquet() {
     let mut harness = Harness::new().await;
     harness

@@ -173,10 +173,16 @@ pub(crate) struct MetadataRequest {
 
 /// Resolve, load, and register every stage referenced by `statement`, then
 /// rewrite the references to the registered table names.
+///
+/// `format_override` carries the `FILE_FORMAT` clause of an enclosing `COPY
+/// INTO ... FROM (SELECT ...)`. A stage reference with its own `(FILE_FORMAT
+/// => ...)` clause keeps it; one without falls back to the override before the
+/// stage's stored default, matching Snowflake's resolution order.
 pub(crate) async fn attach(
     catalog: &Arc<CatalogStore>,
     session: &Session,
     statement: &mut Statement,
+    format_override: Option<&[stage_file_format::OptionPair]>,
 ) -> Result<StageTables, EmulatorError> {
     if !statement.to_string().contains('@') {
         return Ok(StageTables::default());
@@ -203,6 +209,7 @@ pub(crate) async fn attach(
                     session,
                     &reference,
                     &options,
+                    format_override,
                     metadata,
                     index,
                     &mut tables,
@@ -232,6 +239,7 @@ async fn register_reference(
     session: &Session,
     reference: &str,
     options: &[stage_file_format::OptionPair],
+    format_override: Option<&[stage_file_format::OptionPair]>,
     metadata: MetadataRequest,
     index: usize,
     tables: &mut StageTables,
@@ -242,7 +250,14 @@ async fn register_reference(
     // `(FILE_FORMAT => 'name')` and `(FORMAT_NAME => 'name')` name a stored
     // format; `(FILE_FORMAT => (TYPE=CSV …))` is a group of inline options. Both
     // spellings reach the same resolution the `COPY INTO` clause uses.
-    let (named, inline) = stage_file_format::take_named_format(options.to_vec())?;
+    // A reference with no format clause of its own falls back to the enclosing
+    // COPY INTO's FILE_FORMAT before the stage's stored default.
+    let effective_options: &[stage_file_format::OptionPair] = if options.is_empty() {
+        format_override.unwrap_or(options)
+    } else {
+        options
+    };
+    let (named, inline) = stage_file_format::take_named_format(effective_options.to_vec())?;
     let read = stage_file_format::read_format(
         catalog,
         session,

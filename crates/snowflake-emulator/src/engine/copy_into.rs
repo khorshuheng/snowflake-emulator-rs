@@ -629,11 +629,11 @@ impl Engine {
         stage_tables: &[String],
         request: &ExecuteRequest<'_>,
     ) -> Result<QueryResult, EmulatorError> {
-        if !file_format.options.is_empty() {
-            return Err(EmulatorError::Unsupported(
-                "FILE_FORMAT on COPY INTO ... FROM (SELECT ...)".to_string(),
-            ));
-        }
+        // `file_format` is consumed by `stage_scan::attach` before this point: it
+        // overrides the stage default when a stage reference in the query has no
+        // format clause of its own. By the time the query runs, the staged files
+        // are already parsed into batches, so there is nothing left to apply it to.
+        let _ = file_format;
         let (database, schema, table) = resolve_table_name(into, session)?;
         let provider = self
             .catalog
