@@ -1883,11 +1883,18 @@ async fn view_metadata_and_drop() {
         .exec("CREATE OR REPLACE VIEW meta_view AS SELECT id FROM meta")
         .await;
 
-    let tables = harness.exec("SHOW TABLES").await;
-    let view_row = rows(&tables)
+    // `SHOW TABLES` is tables only (`sql-reference/sql/show-tables`); a view is
+    // listed by `SHOW OBJECTS` (with `kind = 'VIEW'`) and by `SHOW VIEWS`.
+    let tables = rows(&harness.exec("SHOW TABLES").await);
+    assert!(
+        tables.iter().all(|row| row[1] != "META_VIEW"),
+        "a view leaked into SHOW TABLES: {tables:?}"
+    );
+    let objects = harness.exec("SHOW OBJECTS").await;
+    let view_row = rows(&objects)
         .into_iter()
         .find(|row| row[1] == "META_VIEW")
-        .expect("the view is listed by SHOW TABLES");
+        .expect("the view is listed by SHOW OBJECTS");
     assert_eq!(view_row[4], "VIEW");
 
     let definitions = harness
@@ -6375,7 +6382,7 @@ async fn show_in_schema_hides_another_sessions_temporary_table() {
 
 /// `SHOW COLUMNS` describes a view. A view has no catalog column records, so its
 /// columns come from planning the view, as `DESCRIBE` does; answering "Object …
-/// does not exist" for an object `SHOW TABLES` lists is the failure to avoid.
+/// does not exist" for an object `SHOW VIEWS` lists is the failure to avoid.
 #[tokio::test]
 async fn show_columns_describes_a_view() {
     let mut harness = Harness::new().await;
@@ -6702,8 +6709,9 @@ async fn information_schema_columns_and_describe_view() {
     assert_eq!(rows(&harness.exec("DESCRIBE VIEW m_src").await)[0][0], "A");
 }
 
-/// `SHOW OBJECTS` lists the same objects as `SHOW TABLES` in the documented
-/// sixteen columns, and deduplicates by name when no `IN` clause pins the scope.
+/// `SHOW OBJECTS` lists tables and views — the views `SHOW VIEWS` reports and the
+/// tables `SHOW TABLES` reports — in the documented sixteen columns, and
+/// deduplicates by name when no `IN` clause pins the scope.
 #[tokio::test]
 async fn show_objects_lists_tables_and_views() {
     let mut harness = Harness::new().await;

@@ -7,6 +7,9 @@ impl Engine {
     /// `SHOW [TERSE] TABLES [ LIKE ] [ IN … ] [ STARTS WITH ] [ LIMIT n [ FROM ] ]`
     /// (`sql-reference/sql/show-tables`).
     ///
+    /// Tables only — the page says `kind` is `TABLE` (permanent), `TEMPORARY` or
+    /// `TRANSIENT`. Views are `SHOW VIEWS` and, with tables, `SHOW OBJECTS`.
+    ///
     /// Rows are ordered lexicographically by database, schema and name: the
     /// documented order, and what makes `LIMIT … FROM '<cursor>'` a stable page,
     /// since the cursor compares against the object name.
@@ -26,8 +29,14 @@ impl Engine {
             let schemas = self.scoped_schemas(&scope, &database).await;
             for schema in schemas {
                 objects.extend(
-                    Box::pin(self.show_objects_in_namespace(session, &database, &schema, &filters))
-                        .await?,
+                    Box::pin(self.show_objects_in_namespace(
+                        session,
+                        &database,
+                        &schema,
+                        &filters,
+                        Listing::Tables,
+                    ))
+                    .await?,
                 );
             }
         }
@@ -77,36 +86,43 @@ impl Engine {
         Ok(nullable_string_result(StatementKind::Show, &names, rows))
     }
 
-    /// The objects of one (database, schema): tables, views, and the session's
-    /// temporary tables.
+    /// The objects of one (database, schema) the listing asks for: tables, a
+    /// session's temporary tables, and — for `SHOW OBJECTS` — views.
     ///
-    /// `SHOW TABLES` and `SHOW OBJECTS` list the same objects and differ only in
-    /// the columns they project, so the walk and the metadata reads happen once.
+    /// `SHOW OBJECTS` lists tables and views (`sql-reference/sql/show-objects`),
+    /// `SHOW TABLES` lists tables only, and the two differ otherwise only in the
+    /// columns they project, so the walk and the metadata reads happen once.
     pub(crate) async fn show_objects_in_namespace(
         &self,
         session: &Session,
         database: &str,
         schema: &str,
         filters: &show_scope::Filters,
+        listing: Listing,
     ) -> Result<Vec<ShowObjectRow>, EmulatorError> {
         // A view's sidecar carries its creation time and comment; a table's comes
         // from the stats sidecar, so the two are collected separately.
-        let views: std::collections::HashMap<String, crate::catalog::ViewDefinition> = self
-            .catalog
-            .view_definitions(database, schema)
-            .await
-            .into_iter()
-            .map(|view| {
-                // The *storage* key, not a folded display name: two views whose
-                // names differ only by case are two objects, and folding their
-                // names here would drop one of them from the listing.
-                (
-                    self.catalog
-                        .resolve_storage_key(database, schema, &view.name),
-                    view,
-                )
-            })
-            .collect();
+        let views: std::collections::HashMap<String, crate::catalog::ViewDefinition> =
+            match listing {
+                Listing::Tables => std::collections::HashMap::new(),
+                Listing::TablesAndViews => self
+                    .catalog
+                    .view_definitions(database, schema)
+                    .await
+                    .into_iter()
+                    .map(|view| {
+                        // The *storage* key, not a folded display name: two views
+                        // whose names differ only by case are two objects, and
+                        // folding their names here would drop one of them from the
+                        // listing.
+                        (
+                            self.catalog
+                                .resolve_storage_key(database, schema, &view.name),
+                            view,
+                        )
+                    })
+                    .collect(),
+            };
         // A temporary table belongs to its session's namespace alone, so it is
         // merged into that namespace's listing and no other.
         let in_session = database.eq_ignore_ascii_case(&session.database)
@@ -152,13 +168,14 @@ impl Engine {
                 ),
                 None => (None, None),
             };
+            // `VIEW` is the only kind a view reports: `SHOW TABLES` has no view
+            // rows, and `SHOW VIEWS` projects its own shape.
             let kind = match view {
                 Some(_) => "VIEW",
-                None if properties.is_some() => properties
+                None => properties
                     .as_ref()
                     .map(|properties| properties.label())
-                    .unwrap_or("VIEW"),
-                None => "VIEW",
+                    .unwrap_or("TABLE"),
             };
             let properties = properties.unwrap_or_default();
             let display = properties.display(&name);
@@ -195,9 +212,9 @@ impl Engine {
     /// `SHOW [TERSE] OBJECTS [ LIKE ] [ IN … ] [ STARTS WITH ] [ LIMIT n [ FROM ] ]`
     /// (`sql-reference/sql/show-objects`).
     ///
-    /// The same objects `SHOW TABLES` lists, in the documented sixteen columns.
-    /// Objects with the same name appear once when no `IN` clause is given
-    /// (documented in the page's usage notes).
+    /// Tables and views, in the documented sixteen columns. Objects with the
+    /// same name appear once when no `IN` clause is given (documented in the
+    /// page's usage notes).
     pub(crate) async fn show_objects(
         &self,
         session: &Session,
@@ -211,8 +228,14 @@ impl Engine {
         for database in self.scoped_databases(&scope).await {
             for schema in self.scoped_schemas(&scope, &database).await {
                 objects.extend(
-                    Box::pin(self.show_objects_in_namespace(session, &database, &schema, &filters))
-                        .await?,
+                    Box::pin(self.show_objects_in_namespace(
+                        session,
+                        &database,
+                        &schema,
+                        &filters,
+                        Listing::TablesAndViews,
+                    ))
+                    .await?,
                 );
             }
         }
@@ -637,7 +660,7 @@ impl Engine {
 
         // A named view is an object with columns too, but it has no Delta table to
         // read them from: plan it, as DESCRIBE does, instead of answering "does
-        // not exist" for an object `SHOW TABLES` lists.
+        // not exist" for an object `SHOW VIEWS` lists.
         if let Some(show_in) = &options.show_in
             && matches!(
                 show_in.parent_type,
@@ -1447,6 +1470,14 @@ fn show_table_row(object: &ShowObjectRow, session: &Session, terse: bool) -> Vec
         Some("OFF".to_string()),  // row_timestamp
         Some("OFF".to_string()),  // error_logging
     ]
+}
+
+/// What a namespace listing includes: `SHOW OBJECTS` tables and views,
+/// `SHOW TABLES` tables only.
+#[derive(Clone, Copy)]
+pub(crate) enum Listing {
+    Tables,
+    TablesAndViews,
 }
 
 /// One object as `SHOW TABLES` and `SHOW OBJECTS` describe it.
