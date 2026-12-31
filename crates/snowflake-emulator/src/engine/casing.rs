@@ -986,7 +986,7 @@ pub(crate) fn invalid_identifier(parts: &[Ident]) -> EmulatorError {
 /// Words that reach this pass as identifiers but stand for a keyword, a
 /// date part or a bare context function, which a later rewrite or the planner
 /// owns rather than a column.
-fn is_rewritten_keyword(ident: &Ident) -> bool {
+pub(crate) fn is_rewritten_keyword(ident: &Ident) -> bool {
     if ident.quote_style.is_some() {
         return false;
     }

@@ -3837,6 +3837,35 @@ async fn rewrite_unpivot(
                     .to_string(),
             )
         })?;
+    // Resolve each IN-list identifier against the row source's columns. The
+    // casing pass skips UNPIVOT's column list (its `factor_sources` declines
+    // the `Unpivot` factor), so the identifiers reach here as written and
+    // this rewrite owns their resolution, with the same rule a bare reference
+    // gets: an exact display match resolves to that column, and anything else
+    // is `000904` as live answers. A resolved identifier whose storage key is
+    // not the written spelling's fold is rewritten to the key, so the value
+    // expression reads the column the label names — a quoted `"x"` over
+    // `(x, "x")` must read the quoted column, not the first one the planner
+    // folds the spelling to.
+    let mut resolved: Vec<Option<(String, Expr, String)>> = Vec::with_capacity(columns.len());
+    for column in &columns {
+        let entry = match &column.expr {
+            Expr::Identifier(written)
+                if !relation.columns.is_empty()
+                    && !super::casing::is_rewritten_keyword(written) =>
+            {
+                let (key, display) = resolve_unpivot_ident(written, &relation)?;
+                let expr = if key == written.value.to_lowercase() {
+                    column.expr.clone()
+                } else {
+                    Expr::Identifier(ident::quote(&key))
+                };
+                Some((key, expr, display))
+            }
+            _ => None,
+        };
+        resolved.push(entry);
+    }
     let unpivoted: Vec<String> = columns
         .iter()
         .map(|column| match &column.expr {
@@ -3847,30 +3876,61 @@ async fn rewrite_unpivot(
     let other_columns: Vec<String> = relation
         .columns
         .iter()
-        .filter(|column| {
-            !unpivoted
+        .filter(|key| {
+            // A resolved IN-list column is excluded by its storage key; an
+            // unresolved expression is excluded by its written text.
+            let by_key = resolved
                 .iter()
-                .any(|name| name.eq_ignore_ascii_case(column))
+                .any(|entry| entry.as_ref().is_some_and(|(k, _, _)| k == *key));
+            let by_text = resolved.iter().zip(columns.iter()).any(|(entry, column)| {
+                entry.is_none()
+                    && match &column.expr {
+                        Expr::Identifier(ident) => ident.value.eq_ignore_ascii_case(key),
+                        other => other.to_string().eq_ignore_ascii_case(key),
+                    }
+            });
+            !by_key && !by_text
         })
         .cloned()
         .collect();
     let include_nulls = matches!(null_inclusion, Some(NullInclusion::IncludeNulls));
+    // The value column parses as an expression; a plain identifier contributes
+    // only its value here. Display writes the quote characters of a quoted
+    // identifier, and quoting that again would mint an alias whose name
+    // carries literal quotes.
+    let value_name = match &value {
+        Expr::Identifier(ident) => ident.value.clone(),
+        other => other.to_string(),
+    };
     let mut branches: Vec<SetExpr> = Vec::new();
     for (index, column) in columns.iter().enumerate() {
-        // The name-column label is the spelling the row source resolved the
-        // column to, not the text as written: an unquoted `jan` labels its row
-        // `JAN` and a quoted `"Jan"` keeps its case. An explicit alias labels
-        // the row with the alias's own spelling (`jan AS january` → `JANUARY`).
-        // The casing pass skips UNPIVOT's column list, so the lookup happens
-        // here against the row source's own columns.
-        let label = match &column.alias {
-            Some(alias) => ident::display_ident(alias),
-            None => match &column.expr {
-                Expr::Identifier(written) => {
-                    bare_column_display(None, written, std::slice::from_ref(&relation))
-                }
-                _ => unpivoted[index].clone(),
-            },
+        // The value expression and the name-column label both come from the
+        // resolution above when there is one: the expression reads the
+        // resolved column's key, and the label is its display spelling (an
+        // unquoted `jan` labels its row `JAN`, a quoted `"Jan"` keeps its
+        // case). An explicit alias labels the row with the alias's own
+        // spelling (`jan AS january` → `JANUARY`). Without a resolution the
+        // label falls back to the written spelling, as before.
+        let (value_expr, label) = match (&resolved[index], &column.alias) {
+            (Some((_, expr, display)), alias) => {
+                let label = match alias {
+                    Some(alias) => ident::display_ident(alias),
+                    None => display.clone(),
+                };
+                (expr.clone(), label)
+            }
+            (None, alias) => {
+                let label = match alias {
+                    Some(alias) => ident::display_ident(alias),
+                    None => match &column.expr {
+                        Expr::Identifier(written) => {
+                            bare_column_display(None, written, std::slice::from_ref(&relation))
+                        }
+                        _ => unpivoted[index].clone(),
+                    },
+                };
+                (column.expr.clone(), label)
+            }
         };
         let mut select = plain_select();
         select.projection = other_columns
@@ -3885,11 +3945,11 @@ async fn rewrite_unpivot(
             alias: ident::quote(&name.value),
         });
         select.projection.push(SelectItem::ExprWithAlias {
-            expr: column.expr.clone(),
-            alias: ident::quote(&value.to_string()),
+            expr: value_expr.clone(),
+            alias: ident::quote(&value_name),
         });
         if !include_nulls {
-            select.selection = Some(Expr::IsNotNull(Box::new(column.expr.clone())));
+            select.selection = Some(Expr::IsNotNull(Box::new(value_expr)));
         }
         select.from = vec![TableWithJoins {
             relation: (*table).clone(),
@@ -3931,6 +3991,33 @@ async fn rewrite_unpivot(
         sample: None,
     };
     Ok(())
+}
+
+/// Resolve an UNPIVOT IN-list identifier against the row source's columns,
+/// the same rule `casing::resolve_column_spellings` applies to a bare
+/// reference: an exact display match resolves to that column's storage key
+/// and display spelling, and anything else — a spelling that folds onto a
+/// column's display without matching it (`Jan` against a quoted-created
+/// `"Jan"`), or a name that matches no column — is `000904 invalid
+/// identifier` as live answers (`sql-reference/identifiers-syntax`).
+fn resolve_unpivot_ident(
+    written: &Ident,
+    relation: &Relation,
+) -> Result<(String, String), EmulatorError> {
+    let display = ident::display_ident(written);
+    for (index, key) in relation.columns.iter().enumerate() {
+        let column_display = relation
+            .displays
+            .get(index)
+            .cloned()
+            .unwrap_or_else(|| snowflake_name(key));
+        if column_display == display {
+            return Ok((key.clone(), column_display));
+        }
+    }
+    Err(super::casing::invalid_identifier(std::slice::from_ref(
+        written,
+    )))
 }
 
 // ---------------------------------------------------------------------------
@@ -5200,13 +5287,23 @@ async fn query_output_spelled(
     let mut scope = scope.clone();
     Box::pin(register_query_ctes(session, query, &mut scope)).await;
     let scope = &scope;
-    match query.body.as_ref() {
+    set_expr_output_spelled(session, query.body.as_ref(), scope).await
+}
+
+/// Output columns of a query body in both spellings. A set operation answers
+/// its leftmost branch's columns, and sqlparser parses a UNION ALL chain
+/// left-deep, so the left spine is walked: the output columns come from the
+/// leftmost branch however deep the chain nests.
+async fn set_expr_output_spelled(
+    session: &Session,
+    body: &SetExpr,
+    scope: &Scope,
+) -> Option<(Vec<String>, Vec<String>)> {
+    match body {
         SetExpr::Select(select) => select_output_spelled(session, select, scope).await,
-        SetExpr::SetOperation { left, .. } => match left.as_ref() {
-            SetExpr::Select(select) => select_output_spelled(session, select, scope).await,
-            SetExpr::Query(query) => Box::pin(query_output_spelled(session, query, scope)).await,
-            _ => None,
-        },
+        SetExpr::SetOperation { left, .. } => {
+            Box::pin(set_expr_output_spelled(session, left, scope)).await
+        }
         SetExpr::Query(query) => Box::pin(query_output_spelled(session, query, scope)).await,
         SetExpr::Values(values) => values_output_columns(values).map(|columns| {
             let displays = columns

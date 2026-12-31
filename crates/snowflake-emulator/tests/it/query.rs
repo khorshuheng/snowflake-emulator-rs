@@ -987,6 +987,15 @@ async fn pivot_and_unpivot_reshape_rows() {
             vec!["2", "BETA", "200"],
         ]
     );
+
+    // A quoted value-column name contributes its value, not its Display
+    // text: no output column may carry literal quote characters.
+    let result = harness
+        .exec("SELECT * FROM wide UNPIVOT (\"Val\" FOR col IN (a, b)) ORDER BY id, col")
+        .await;
+    for name in column_names(&result) {
+        assert!(!name.contains('"'), "column name carries quotes: {name}");
+    }
 }
 
 #[tokio::test]
@@ -1054,6 +1063,123 @@ async fn unpivot_matches_the_documented_example() {
             vec!["2", "clothes", "MARCH", "150"],
         ]
     );
+}
+
+#[tokio::test]
+async fn unpivot_over_a_union_source_keeps_the_other_columns() {
+    // A set operation answers its leftmost branch's columns however deep the
+    // UNION ALL chain nests, so the non-IN-list columns survive UNPIVOT over
+    // a union source, and a strict wildcard reads the rewritten union's
+    // columns.
+    let mut harness = Harness::new().await;
+    harness
+        .exec("CREATE OR REPLACE TABLE base (x INT, y INT)")
+        .await;
+    harness
+        .exec("INSERT INTO base VALUES (1, 10), (2, 20)")
+        .await;
+
+    let result = harness
+        .exec(
+            "WITH c AS (\
+               SELECT x, y FROM base WHERE x = 1 \
+               UNION ALL SELECT x, y FROM base WHERE x = 2 \
+               UNION ALL SELECT 3, 30) \
+             SELECT * FROM c UNPIVOT (v FOR n IN (x)) ORDER BY v",
+        )
+        .await;
+    assert_eq!(column_names(&result), vec!["Y", "N", "V"]);
+    assert_eq!(
+        rows(&result),
+        vec![
+            vec!["10", "X", "1"],
+            vec!["20", "X", "2"],
+            vec!["30", "X", "3"],
+        ]
+    );
+
+    // The same over a derived table, and a strict wildcard over a
+    // three-column UNPIVOT, which reads the rewritten union's columns.
+    let result = harness
+        .exec(
+            "SELECT * FROM (\
+               SELECT 1 AS x, 10 AS y \
+               UNION ALL SELECT 2, 20 \
+               UNION ALL SELECT 3, 30) \
+             UNPIVOT (v FOR n IN (x)) ORDER BY v",
+        )
+        .await;
+    assert_eq!(column_names(&result), vec!["Y", "N", "V"]);
+
+    harness
+        .exec("CREATE OR REPLACE TABLE wide3 (id INT, a INT, b INT, c INT)")
+        .await;
+    harness
+        .exec("INSERT INTO wide3 VALUES (1, 10, 100, 1000)")
+        .await;
+    let result = harness
+        .exec("SELECT * EXCLUDE (id) FROM wide3 UNPIVOT (val FOR col IN (a, b, c)) ORDER BY col")
+        .await;
+    assert_eq!(column_names(&result), vec!["COL", "VAL"]);
+    assert_eq!(
+        rows(&result),
+        vec![
+            vec!["A", "10"],
+            vec!["B", "100"],
+            vec!["C", "1000"],
+        ]
+    );
+}
+
+#[tokio::test]
+async fn unpivot_resolves_in_list_spellings_like_a_bare_reference() {
+    // The casing pass skips UNPIVOT's column list, so the rewrite resolves
+    // the IN-list identifiers itself, with the rule a bare reference gets
+    // (`sql-reference/identifiers-syntax`): an exact display match reads that
+    // column, and any other spelling is `000904` rather than a resolution.
+    let mut harness = Harness::new().await;
+    // Two columns whose spellings fold onto one key: `X` and `x`.
+    harness
+        .exec("CREATE OR REPLACE TABLE t (x INT, \"x\" INT)")
+        .await;
+    harness.exec("INSERT INTO t VALUES (1, 2)").await;
+
+    // The quoted spelling reads the quoted column's own values and keeps the
+    // unquoted column as an other column: label and value name the same
+    // column.
+    let result = harness
+        .exec("SELECT * FROM t UNPIVOT (v FOR n IN (\"x\"))")
+        .await;
+    assert_eq!(column_names(&result), vec!["X", "N", "V"]);
+    assert_eq!(rows(&result), vec![vec!["1", "x", "2"]]);
+
+    // The unquoted spelling reads the unquoted column.
+    let result = harness
+        .exec("SELECT * FROM t UNPIVOT (v FOR n IN (x))")
+        .await;
+    assert_eq!(rows(&result), vec![vec!["2", "X", "1"]]);
+
+    // Against a quoted-created column, the unquoted spelling folds onto the
+    // display without matching it: `000904`, as a bare reference answers.
+    harness
+        .exec("CREATE OR REPLACE TABLE q (\"Jan\" INT, other INT)")
+        .await;
+    harness.exec("INSERT INTO q VALUES (100, 1)").await;
+    let error = harness
+        .try_exec("SELECT * FROM q UNPIVOT (v FOR n IN (Jan))")
+        .await
+        .expect_err("unquoted Jan against quoted-created \"Jan\"");
+    assert_eq!(error.code(), "000904");
+    assert!(
+        error.to_string().contains("invalid identifier"),
+        "{error}"
+    );
+
+    // The exact quoted spelling still resolves, label and value alike.
+    let result = harness
+        .exec("SELECT * FROM q UNPIVOT (v FOR n IN (\"Jan\"))")
+        .await;
+    assert_eq!(rows(&result), vec![vec!["1", "Jan", "100"]]);
 }
 
 #[tokio::test]
