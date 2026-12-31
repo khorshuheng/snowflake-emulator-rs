@@ -80,7 +80,7 @@ Implemented:
   naming the clause instead of being silently ignored. `SHOW VIEWS` lists view
   definitions in the documented 13 columns (`text` is the stored `SELECT`,
   `is_secure` follows the sidecar, `created_on` is a `TIMESTAMP_LTZ` in the
-  session timezone), `SHOW OBJECTS` lists the same objects in the documented
+  session timezone), `SHOW OBJECTS` lists tables and views in the documented
   sixteen columns (deduplicated by name when no `IN` clause is given),
   `SHOW WAREHOUSES` reports the configured warehouse from the static model (no
   sizing or lifecycle is modelled, so the lifecycle timestamps are empty), and
@@ -1081,7 +1081,7 @@ rejected) without running it, and a table and a view cannot share a name. A
 declared column list (`CREATE VIEW v (a, b) AS …`) renames the body's output
 columns, and each column keeps the spelling Snowflake reports: a quoted alias as
 written, an unquoted alias folded to upper case, an unaliased column with its
-source's spelling. Views appear in `SHOW TABLES` with kind
+source's spelling. Views appear in `SHOW OBJECTS` with kind
 `VIEW` and in `INFORMATION_SCHEMA.VIEWS` with their definition.
 
 A view body may use a `WITH` clause (`sql-reference/constructs/with`): the bindings
