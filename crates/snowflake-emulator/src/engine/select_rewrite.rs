@@ -3857,22 +3857,36 @@ async fn rewrite_unpivot(
     let include_nulls = matches!(null_inclusion, Some(NullInclusion::IncludeNulls));
     let mut branches: Vec<SetExpr> = Vec::new();
     for (index, column) in columns.iter().enumerate() {
+        // The name-column label is the spelling the row source resolved the
+        // column to, not the text as written: an unquoted `jan` labels its row
+        // `JAN` and a quoted `"Jan"` keeps its case. An explicit alias labels
+        // the row with the alias's own spelling (`jan AS january` → `JANUARY`).
+        // The casing pass skips UNPIVOT's column list, so the lookup happens
+        // here against the row source's own columns.
+        let label = match &column.alias {
+            Some(alias) => ident::display_ident(alias),
+            None => match &column.expr {
+                Expr::Identifier(written) => {
+                    bare_column_display(None, written, std::slice::from_ref(&relation))
+                }
+                _ => unpivoted[index].clone(),
+            },
+        };
         let mut select = plain_select();
         select.projection = other_columns
             .iter()
             .map(|column| SelectItem::UnnamedExpr(Expr::Identifier(ident::quote(column))))
             .collect();
-        select.projection.push(SelectItem::ExprWithAlias {
-            expr: column.expr.clone(),
-            alias: ident::quote(&value.to_string()),
-        });
-        let label = match &column.alias {
-            Some(alias) => alias.value.clone(),
-            None => unpivoted[index].clone(),
-        };
+        // Live puts the name column before the value column
+        // (`sql-reference/constructs/unpivot`: the example answers
+        // `EMPID, DEPT, MONTH, SALES`).
         select.projection.push(SelectItem::ExprWithAlias {
             expr: Expr::Value(Value::SingleQuotedString(label).into()),
             alias: ident::quote(&name.value),
+        });
+        select.projection.push(SelectItem::ExprWithAlias {
+            expr: column.expr.clone(),
+            alias: ident::quote(&value.to_string()),
         });
         if !include_nulls {
             select.selection = Some(Expr::IsNotNull(Box::new(column.expr.clone())));

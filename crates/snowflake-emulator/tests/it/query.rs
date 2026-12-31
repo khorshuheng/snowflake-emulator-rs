@@ -953,17 +953,18 @@ async fn pivot_and_unpivot_reshape_rows() {
         .exec("INSERT INTO wide VALUES (1, 10, 100), (2, NULL, 200)")
         .await;
 
-    // EXCLUDE NULLS is the default.
+    // EXCLUDE NULLS is the default. Live puts the name column before the
+    // value column and labels each row with the resolved column name.
     let result = harness
         .exec("SELECT * FROM wide UNPIVOT (val FOR col IN (a, b)) ORDER BY id, col")
         .await;
-    assert_eq!(column_names(&result), vec!["ID", "VAL", "COL"]);
+    assert_eq!(column_names(&result), vec!["ID", "COL", "VAL"]);
     assert_eq!(
         rows(&result),
         vec![
-            vec!["1", "10", "a"],
-            vec!["1", "100", "b"],
-            vec!["2", "200", "b"],
+            vec!["1", "A", "10"],
+            vec!["1", "B", "100"],
+            vec!["2", "B", "200"],
         ]
     );
 
@@ -971,6 +972,88 @@ async fn pivot_and_unpivot_reshape_rows() {
         .exec("SELECT * FROM wide UNPIVOT INCLUDE NULLS (val FOR col IN (a, b)) ORDER BY id, col")
         .await;
     assert_eq!(rows(&result).len(), 4);
+
+    // An explicit alias labels the row with the alias's own spelling.
+    let result = harness
+        .exec(
+            "SELECT * FROM wide UNPIVOT (val FOR col IN (a AS alpha, b AS beta)) ORDER BY id, col",
+        )
+        .await;
+    assert_eq!(
+        rows(&result),
+        vec![
+            vec!["1", "ALPHA", "10"],
+            vec!["1", "BETA", "100"],
+            vec!["2", "BETA", "200"],
+        ]
+    );
+}
+
+#[tokio::test]
+async fn unpivot_matches_the_documented_example() {
+    // The worked example of `sql-reference/constructs/unpivot`: the header
+    // puts the name column before the value column, and the rows are labelled
+    // with the resolved column names rather than the text as written.
+    let mut harness = Harness::new().await;
+    harness
+        .exec(
+            "CREATE OR REPLACE TABLE monthly_sales \
+             (empid INT, dept VARCHAR, jan INT, feb INT, mar INT, apr INT)",
+        )
+        .await;
+    harness
+        .exec(
+            "INSERT INTO monthly_sales VALUES \
+             (1, 'electronics', 100, 200, 300, 100), \
+             (2, 'clothes', 100, 300, 150, 200)",
+        )
+        .await;
+
+    let result = harness
+        .exec(
+            "SELECT * FROM monthly_sales UNPIVOT (sales FOR month IN (jan, feb, mar, apr)) \
+             ORDER BY empid, month",
+        )
+        .await;
+    assert_eq!(
+        column_names(&result),
+        vec!["EMPID", "DEPT", "MONTH", "SALES"]
+    );
+    assert_eq!(
+        rows(&result),
+        vec![
+            vec!["1", "electronics", "APR", "100"],
+            vec!["1", "electronics", "FEB", "200"],
+            vec!["1", "electronics", "JAN", "100"],
+            vec!["1", "electronics", "MAR", "300"],
+            vec!["2", "clothes", "APR", "200"],
+            vec!["2", "clothes", "FEB", "300"],
+            vec!["2", "clothes", "JAN", "100"],
+            vec!["2", "clothes", "MAR", "150"],
+        ]
+    );
+
+    // The doc's alias form labels the rows with the alias spelling.
+    let result = harness
+        .exec(
+            "SELECT * FROM monthly_sales \
+             UNPIVOT (sales FOR month IN (jan AS january, feb AS february, mar AS march, apr AS april)) \
+             ORDER BY empid, month",
+        )
+        .await;
+    assert_eq!(
+        rows(&result),
+        vec![
+            vec!["1", "electronics", "APRIL", "100"],
+            vec!["1", "electronics", "FEBRUARY", "200"],
+            vec!["1", "electronics", "JANUARY", "100"],
+            vec!["1", "electronics", "MARCH", "300"],
+            vec!["2", "clothes", "APRIL", "200"],
+            vec!["2", "clothes", "FEBRUARY", "300"],
+            vec!["2", "clothes", "JANUARY", "100"],
+            vec!["2", "clothes", "MARCH", "150"],
+        ]
+    );
 }
 
 #[tokio::test]
